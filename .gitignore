@@ -1,0 +1,19 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Local secrets & synced course material
+.env
+.env.*
+courses/
+.moodle-sync.json
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
