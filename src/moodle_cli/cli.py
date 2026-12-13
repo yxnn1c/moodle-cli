@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 from rich.console import Console
@@ -43,6 +45,81 @@ def _emit_json(data: Any) -> None:
 def _die(msg: str, code: int = 1) -> None:
     err_console.print(f"[red]Error:[/red] {msg}")
     raise typer.Exit(code=code)
+
+
+def _resolve_timezone(tz_name: str | None = None) -> tzinfo:
+    """Resolve an explicit IANA timezone or auto-detect the user's local system timezone."""
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            _die(f"Unknown timezone '{tz_name}'. Use an IANA name like 'Europe/Berlin' or 'UTC'.")
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _format_relative(dt: datetime, now: datetime) -> tuple[str, bool]:
+    """Return a compact human-readable relative delta and whether dt is in the past."""
+    delta_secs = int((dt - now).total_seconds())
+    is_past = delta_secs < 0
+    secs = abs(delta_secs)
+
+    if secs < 60:
+        label = "just now" if is_past else "<1m"
+    elif secs < 3600:
+        mins = secs // 60
+        label = f"{mins}m ago" if is_past else f"in {mins}m"
+    elif secs < 86400:
+        hours = secs // 3600
+        mins = (secs % 3600) // 60
+        span = f"{hours}h {mins}m" if hours < 6 and mins else f"{hours}h"
+        label = f"{span} ago" if is_past else f"in {span}"
+    else:
+        days = secs // 86400
+        hours = (secs % 86400) // 3600
+        span = f"{days}d {hours}h" if days < 7 and hours else f"{days}d"
+        label = f"{span} ago" if is_past else f"in {span}"
+    return label, is_past
+
+
+def _format_due_datetime(
+    due_timestamp: int | None,
+    due_at: str | None,
+    *,
+    tz: tzinfo | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str, bool, bool]:
+    """Format a deadline into the user's timezone.
+
+    Returns (formatted_date, relative_text, is_overdue, is_soon).
+    """
+    target_tz = tz or _resolve_timezone()
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(target_tz)
+
+    dt: datetime | None = None
+    if due_timestamp is not None:
+        dt = datetime.fromtimestamp(due_timestamp, tz=timezone.utc).astimezone(target_tz)
+    elif due_at:
+        try:
+            parsed = datetime.fromisoformat(due_at)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            dt = parsed.astimezone(target_tz)
+        except ValueError:
+            return due_at, "-", False, False
+
+    if dt is None:
+        return "-", "-", False, False
+
+    tz_abbr = dt.tzname() or ""
+    tz_suffix = f" {tz_abbr}" if tz_abbr else ""
+    if dt.year == ref_now.year:
+        formatted = f"{dt.strftime('%a, %d %b, %H:%M')}{tz_suffix}"
+    else:
+        formatted = f"{dt.strftime('%a, %d %b %Y, %H:%M')}{tz_suffix}"
+
+    rel, is_past = _format_relative(dt, ref_now)
+    is_soon = not is_past and (dt - ref_now).total_seconds() <= 48 * 3600
+    return formatted, rel, is_past, is_soon
 
 
 @auth_app.command("login")
@@ -204,6 +281,10 @@ def cmd_deadlines(
     course_id: Annotated[int | None, typer.Option("--course", "-c", help="Filter by course ID")] = None,
     limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum events")] = 50,
     include_overdue: Annotated[bool, typer.Option("--overdue/--no-overdue", help="Include overdue items")] = True,
+    tz_name: Annotated[
+        str | None,
+        typer.Option("--tz", help="Override timezone (IANA name, e.g. Europe/Berlin). Defaults to system timezone."),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Output JSON")] = False,
 ) -> None:
     """List upcoming deadlines, assignments, and calendar events."""
@@ -226,18 +307,34 @@ def cmd_deadlines(
         console.print(f"[green]No upcoming deadlines in the next {days} days.[/green]")
         return
 
-    table = Table(title=f"Upcoming Deadlines (next {days} days)")
-    table.add_column("Due", style="cyan")
+    local_tz = _resolve_timezone(tz_name)
+    now_local = datetime.now(timezone.utc).astimezone(local_tz)
+    tz_label = now_local.tzname() or str(local_tz)
+
+    table = Table(title=f"Upcoming Deadlines (next {days} days · {tz_label})")
+    table.add_column("Due", style="cyan", no_wrap=True)
+    table.add_column("In", no_wrap=True)
     table.add_column("Course")
     table.add_column("Activity", style="bold")
     table.add_column("Type", style="magenta")
     table.add_column("CMID", justify="right", style="dim")
     for ev in events:
-        due = ev.due_at or "-"
-        if ev.overdue:
-            due = f"[red]OVERDUE {due}[/red]"
+        due_str, rel_str, is_past, is_soon = _format_due_datetime(
+            ev.due_timestamp, ev.due_at, tz=local_tz, now=now_local
+        )
+        is_overdue = ev.overdue or is_past
+        if is_overdue:
+            due_cell = f"[red]{due_str}[/red]"
+            rel_cell = f"[bold red]OVERDUE ({rel_str})[/bold red]"
+        elif is_soon:
+            due_cell = f"[yellow]{due_str}[/yellow]"
+            rel_cell = f"[yellow]{rel_str}[/yellow]"
+        else:
+            due_cell = due_str
+            rel_cell = f"[dim]{rel_str}[/dim]"
         table.add_row(
-            due,
+            due_cell,
+            rel_cell,
             ev.course_name or (str(ev.course_id) if ev.course_id else "-"),
             ev.name,
             ev.modname or "-",
