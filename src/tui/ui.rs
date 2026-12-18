@@ -1,7 +1,8 @@
 //! Ratatui rendering for the interactive TUI.
 
 use crate::tui::app::{
-    deadline_countdown, deadline_due_local, App, CountdownKind, FocusPane, MainTab, Preview,
+    format_bytes, App, CountdownKind, FocusPane, FolderBrowserState, MainTab, Preview,
+    deadline_countdown, deadline_due_local,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -43,6 +44,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_status(frame, app, chunks[2]);
     if let Some(preview) = app.preview.as_ref() {
         render_preview(frame, app, preview, area);
+    }
+    if let Some(browser) = app.folder_browser.as_ref() {
+        render_folder_browser(frame, browser, area);
     }
     if app.help_open {
         render_help(frame, area);
@@ -600,6 +604,8 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 
     let hints = if app.search_active {
         " Type to filter live  ·  Enter keep filter  ·  Esc clear search"
+    } else if app.folder_browser.is_some() {
+        " j/k: navigate  d/Enter: download file  a: download all  Esc: back  ?: help  q: quit"
     } else if app.preview.is_some() {
         " j/k or PgUp/PgDn scroll  ·  d download attachment  ·  Esc close preview"
     } else {
@@ -682,6 +688,124 @@ fn preview_line(raw: &str) -> Line<'static> {
     Line::from(Span::styled(raw.to_string(), style))
 }
 
+fn render_folder_browser(frame: &mut Frame, browser: &FolderBrowserState, area: Rect) {
+    let popup = centered_rect(86, 84, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Line::from(Span::styled(
+            format!(" Folder · {} ", browser.detail.title),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let description = browser
+        .detail
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let header_height = if description.is_some() { 2 } else { 1 };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let file_count = browser.detail.files.len();
+    let count_label = if file_count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{file_count} files")
+    };
+    let mut header_lines = vec![Line::from(vec![
+        Span::styled(
+            browser.detail.title.clone(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  ·  {count_label}"), Style::default().fg(MUTED)),
+    ])];
+    if let Some(desc) = description {
+        header_lines.push(Line::from(Span::styled(
+            desc.to_string(),
+            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(header_lines)).wrap(Wrap { trim: true }),
+        rows[0],
+    );
+
+    if browser.detail.files.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " (This folder is empty.)",
+                Style::default().fg(MUTED),
+            ))),
+            rows[1],
+        );
+    } else {
+        let items: Vec<ListItem> = browser
+            .detail
+            .files
+            .iter()
+            .map(|file| {
+                let badge = file
+                    .subfolder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|sub| format!("{sub}/"))
+                    .unwrap_or_else(|| "./".to_string());
+                let mut spans = vec![
+                    Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(ACCENT_ALT)
+                            .add_modifier(Modifier::DIM),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        file.name.clone(),
+                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if let Some(size) = file.size {
+                    spans.push(Span::styled(
+                        format!("  {}", format_bytes(size)),
+                        Style::default().fg(MUTED),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(items)
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        let mut state = ListState::default();
+        state = state.with_selected(Some(browser.selected.min(file_count - 1)));
+        frame.render_stateful_widget(list, rows[1], &mut state);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " j/k navigate · g/G first/last · d/Enter download file · a/D download all · Esc back ",
+            Style::default().fg(MUTED),
+        ))),
+        rows[2],
+    );
+}
+
 fn render_help(frame: &mut Frame, area: Rect) {
     let popup = centered_rect(68, 76, area);
     frame.render_widget(Clear, popup);
@@ -706,7 +830,12 @@ fn render_help(frame: &mut Frame, area: Rect) {
         help_line("s", "Incrementally sync selected course into ./courses/"),
         help_line("r", "Refresh the current view"),
         help_line("PgUp / PgDn, Home / End", "Scroll an open preview"),
-        help_line("Esc", "Close preview, help, or search"),
+        help_line("Folder: j/k, Up/Down", "Navigate files in the Folder Browser"),
+        help_line("Folder: g/G, Home/End", "Jump to first / last file in folder"),
+        help_line("Folder: d / Enter", "Download selected file into Downloads folder"),
+        help_line("Folder: a / D", "Download all folder files preserving subfolders"),
+        help_line("Folder: Esc / Backspace", "Close Folder Browser and return to modules"),
+        help_line("Esc", "Close preview, folder browser, help, or search"),
         help_line("? / q / Ctrl-C", "Toggle help / quit"),
     ];
     frame.render_widget(
@@ -1050,6 +1179,100 @@ mod tests {
         assert!(text.contains("Slides Folder"));
         assert!(text.contains("lecture.pdf"));
         assert!(text.contains("week1/"));
+    }
+
+    #[test]
+    fn renders_folder_browser_with_nested_subfolders_and_selection() {
+        use crate::models::FolderDetail;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let detail = FolderDetail {
+            cmid: 303,
+            title: "Kapitel Ordner".to_string(),
+            url: "https://moodle.example.edu/mod/folder/view.php?id=303".to_string(),
+            description: Some("Nested folder material".to_string()),
+            files: vec![
+                FileAttachment {
+                    name: "first.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/first.pdf".to_string(),
+                    mime_type: None,
+                    size: Some(1024),
+                    subfolder: None,
+                },
+                FileAttachment {
+                    name: "intro.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/intro.pdf".to_string(),
+                    mime_type: None,
+                    size: Some(2048),
+                    subfolder: Some("Kapitel 1".to_string()),
+                },
+                FileAttachment {
+                    name: "deep.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/deep.pdf".to_string(),
+                    mime_type: None,
+                    size: Some(4096),
+                    subfolder: Some("Kapitel 2/Deep".to_string()),
+                },
+                FileAttachment {
+                    name: "summary.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/summary.pdf".to_string(),
+                    mime_type: None,
+                    size: None,
+                    subfolder: Some("Kapitel 2".to_string()),
+                },
+            ],
+            download_zip_url: None,
+        };
+        let mut app = sample_app();
+        app.course_details
+            .get_mut(&1)
+            .unwrap()
+            .sections[0]
+            .modules
+            .push(module(303, "Kapitel Ordner", "folder"));
+        app.module_previews
+            .insert(303, ModulePreview::Folder(detail));
+        app.focus = FocusPane::Modules;
+        app.module_sel = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let text = render_to_string(&app, 140, 36);
+        assert!(text.contains("Folder · Kapitel Ordner"));
+        assert!(text.contains("4 files"));
+        assert!(text.contains("Nested folder material"));
+        assert!(text.contains("./"));
+        assert!(text.contains("Kapitel 1/"));
+        assert!(text.contains("Kapitel 2/"));
+        assert!(text.contains("Kapitel 2/Deep/"));
+        assert!(text.contains("first.pdf"));
+        assert!(text.contains("1.0 KB"));
+        assert!(text.contains("j/k: navigate"));
+        assert!(text.contains("a: download all"));
+        assert!(text
+            .lines()
+            .any(|line| line.contains('▶') && line.contains("first.pdf")));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let text = render_to_string(&app, 140, 36);
+        assert!(text
+            .lines()
+            .any(|line| line.contains('▶') && line.contains("deep.pdf")));
+
+        for (width, height) in [(40, 12), (24, 8)] {
+            let _ = render_to_string(&app, width, height);
+        }
+    }
+
+    #[test]
+    fn help_overlay_documents_folder_browser_controls() {
+        let mut app = sample_app();
+        app.help_open = true;
+        let text = render_to_string(&app, 140, 40);
+        assert!(text.contains("Folder: j/k, Up/Down"));
+        assert!(text.contains("Folder: d / Enter"));
+        assert!(text.contains("Folder: a / D"));
+        assert!(text.contains("Folder: Esc / Backspace"));
     }
 
     #[test]

@@ -5,7 +5,7 @@ pub mod app;
 mod ui;
 
 use crate::client::MoodleClient;
-use crate::models::{MoodleError, Result};
+use crate::models::{FileAttachment, MoodleError, Result};
 use crate::sync::{SyncOptions, sync_course};
 use app::{Action, App, AppMsg, ModulePreview};
 use crossterm::cursor::Show;
@@ -194,6 +194,22 @@ async fn run_action(action: Action, client: Arc<Mutex<MoodleClient>>) -> AppMsg 
             };
             AppMsg::DownloadFinished { label, result }
         }
+        Action::DownloadFolderAll {
+            label,
+            files,
+            destination,
+        } => {
+            let destination_text = destination.to_string_lossy().to_string();
+            let result = {
+                let mut c = client.lock().await;
+                download_folder_files(&mut c, &files, &destination).await
+            };
+            AppMsg::FolderDownloadFinished {
+                label,
+                destination: destination_text,
+                result,
+            }
+        }
         Action::DownloadModule { label, module } => {
             let result = {
                 let mut c = client.lock().await;
@@ -242,4 +258,39 @@ async fn download_to_downloads(client: &mut MoodleClient, url: &str) -> Result<(
     std::fs::create_dir_all(&dir)?;
     let (path, bytes, _meta) = client.download_file(url, &dir).await?;
     Ok((path.to_string_lossy().to_string(), bytes))
+}
+
+async fn download_folder_files(
+    client: &mut MoodleClient,
+    files: &[FileAttachment],
+    destination: &Path,
+) -> Result<(usize, u64)> {
+    std::fs::create_dir_all(destination)?;
+    let mut downloaded = 0usize;
+    let mut total_bytes = 0u64;
+    for file in files {
+        if file.url.trim().is_empty() {
+            continue;
+        }
+        let mut dir = destination.to_path_buf();
+        if let Some(sub) = file
+            .subfolder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for part in sub.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()) {
+                dir = dir.join(crate::sync::sanitize_name(part, 100, "subfolder"));
+            }
+        }
+        std::fs::create_dir_all(&dir)?;
+        let file_name = crate::sync::sanitize_name(&file.name, 100, "file");
+        let target = dir.join(file_name);
+        let (_path, bytes, _meta) = client.download_file(&file.url, &target).await.map_err(|err| {
+            MoodleError::Other(format!("Failed to download {}: {err}", file.name))
+        })?;
+        downloaded += 1;
+        total_bytes += bytes;
+    }
+    Ok((downloaded, total_bytes))
 }

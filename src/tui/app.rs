@@ -97,6 +97,30 @@ impl Preview {
 }
 
 #[derive(Debug, Clone)]
+pub struct FolderBrowserState {
+    pub detail: FolderDetail,
+    pub selected: usize,
+}
+
+impl FolderBrowserState {
+    pub fn new(detail: FolderDetail) -> Self {
+        Self {
+            detail,
+            selected: 0,
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.detail.files.len();
+        self.selected = if len == 0 { 0 } else { self.selected.min(len - 1) };
+    }
+
+    pub fn selected_file(&self) -> Option<&FileAttachment> {
+        self.detail.files.get(self.selected)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ModulePreview {
     Assignment(AssignmentDetail),
     Page(PageDetail),
@@ -126,6 +150,11 @@ pub enum Action {
     },
     LoadAnnouncementThread { discussion_id: u64 },
     DownloadUrl { label: String, url: String },
+    DownloadFolderAll {
+        label: String,
+        files: Vec<FileAttachment>,
+        destination: std::path::PathBuf,
+    },
     DownloadModule { label: String, module: CourseModule },
     SyncCourse { course_id: u64 },
 }
@@ -157,6 +186,11 @@ pub enum AppMsg {
     DownloadFinished {
         label: String,
         result: MoodleResult<(String, u64)>,
+    },
+    FolderDownloadFinished {
+        label: String,
+        destination: String,
+        result: MoodleResult<(usize, u64)>,
     },
     SyncFinished {
         result: MoodleResult<SyncReport>,
@@ -194,6 +228,7 @@ pub struct App {
     pub(crate) loading_announcements: bool,
     pub(crate) module_previews: HashMap<u64, ModulePreview>,
     pub(crate) threads: HashMap<u64, ForumDiscussionDetail>,
+    pub(crate) folder_browser: Option<FolderBrowserState>,
     pub(crate) preview: Option<Preview>,
     pub(crate) help_open: bool,
     pub(crate) status: String,
@@ -229,6 +264,7 @@ impl App {
             loading_announcements: false,
             module_previews: HashMap::new(),
             threads: HashMap::new(),
+            folder_browser: None,
             preview: None,
             help_open: false,
             status: String::new(),
@@ -448,8 +484,19 @@ impl App {
                     Ok(detail) => {
                         let stored = detail.clone();
                         self.module_previews.insert(cmid, detail);
-                        if let Some(preview) = self.preview.as_mut() {
-                            if preview.source == (PreviewSource::Module { cmid }) {
+                        let matching_preview = self
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.source == (PreviewSource::Module { cmid }));
+                        if matching_preview {
+                            if let ModulePreview::Folder(folder) = &stored {
+                                self.preview = None;
+                                self.folder_browser = Some(FolderBrowserState::new(folder.clone()));
+                                self.set_status(format!(
+                                    "Folder opened: {} file(s)",
+                                    folder.files.len()
+                                ));
+                            } else if let Some(preview) = self.preview.as_mut() {
                                 let base_title = preview.title.clone();
                                 let title = preview_title(&base_title, &stored);
                                 let (lines, attachments) = module_preview_content(&stored);
@@ -536,6 +583,20 @@ impl App {
                 }
                 Vec::new()
             }
+            AppMsg::FolderDownloadFinished {
+                label,
+                destination,
+                result,
+            } => {
+                match result {
+                    Ok((count, bytes)) => self.set_status(format!(
+                        "Downloaded {count} file(s) from {label} -> {destination} ({})",
+                        format_bytes(bytes)
+                    )),
+                    Err(err) => self.set_status(format!("Folder download failed: {err}")),
+                }
+                Vec::new()
+            }
             AppMsg::SyncFinished { result } => {
                 match result {
                     Ok(report) => {
@@ -576,6 +637,9 @@ impl App {
                 _ => {}
             }
             return Vec::new();
+        }
+        if self.folder_browser.is_some() {
+            return self.handle_folder_key(key);
         }
         if self.search_active {
             return self.handle_search_key(key);
@@ -670,6 +734,111 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_folder_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => {
+                self.folder_browser = None;
+                Vec::new()
+            }
+            KeyCode::Char('q') => {
+                self.quit = true;
+                Vec::new()
+            }
+            KeyCode::Char('?') => {
+                self.help_open = true;
+                Vec::new()
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.move_folder_selection(1);
+                Vec::new()
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.move_folder_selection(-1);
+                Vec::new()
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.jump_folder_selection(false);
+                Vec::new()
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.jump_folder_selection(true);
+                Vec::new()
+            }
+            KeyCode::Char('d') | KeyCode::Enter => self.download_selected_folder_file(),
+            KeyCode::Char('a') | KeyCode::Char('D') => self.download_all_folder_files(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_folder_selection(&mut self, delta: isize) {
+        let len = self
+            .folder_browser
+            .as_ref()
+            .map(|b| b.detail.files.len())
+            .unwrap_or(0);
+        if let Some(browser) = self.folder_browser.as_mut() {
+            browser.selected = move_index(browser.selected, delta, len);
+        }
+    }
+
+    fn jump_folder_selection(&mut self, to_end: bool) {
+        if let Some(browser) = self.folder_browser.as_mut() {
+            let len = browser.detail.files.len();
+            browser.selected = if len == 0 {
+                0
+            } else if to_end {
+                len - 1
+            } else {
+                0
+            };
+        }
+    }
+
+    fn download_selected_folder_file(&mut self) -> Vec<Action> {
+        let Some(file) = self
+            .folder_browser
+            .as_ref()
+            .and_then(|b| b.selected_file().cloned())
+        else {
+            self.set_status("No file selected in folder.");
+            return Vec::new();
+        };
+        if file.url.trim().is_empty() {
+            self.set_status(format!("File '{}' has no download URL.", file.name));
+            return Vec::new();
+        }
+        self.set_status(format!("Downloading {} ...", file.name));
+        vec![Action::DownloadUrl {
+            label: file.name,
+            url: file.url,
+        }]
+    }
+
+    fn download_all_folder_files(&mut self) -> Vec<Action> {
+        let Some(browser) = self.folder_browser.as_ref() else {
+            return Vec::new();
+        };
+        if browser.detail.files.is_empty() {
+            self.set_status("Folder has no files to download.");
+            return Vec::new();
+        }
+        let label = browser.detail.title.clone();
+        let files = browser.detail.files.clone();
+        let destination = crate::config::default_download_dir()
+            .join(crate::sync::sanitize_name(&label, 100, "folder"));
+        self.set_status(format!(
+            "Downloading {} file(s) from '{}' -> {} ...",
+            files.len(),
+            label,
+            destination.display()
+        ));
+        vec![Action::DownloadFolderAll {
+            label,
+            files,
+            destination,
+        }]
     }
 
     fn handle_preview_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -871,6 +1040,11 @@ impl App {
         };
         let course = self.selected_course().map(|c| (c.id, c.fullname.clone()));
         if let Some(detail) = self.module_previews.get(&module.cmid).cloned() {
+            if let ModulePreview::Folder(folder) = detail {
+                self.preview = None;
+                self.folder_browser = Some(FolderBrowserState::new(folder));
+                return Vec::new();
+            }
             self.preview = Some(preview_from_module_detail(&module.name, &detail));
             return Vec::new();
         }
@@ -1933,6 +2107,250 @@ mod tests {
         assert!(app.status.contains("2 written"));
         assert!(app.status.contains("10 skipped"));
         assert!(app.status.contains("1 failed"));
+    }
+
+    fn sample_folder_detail() -> FolderDetail {
+        FolderDetail {
+            cmid: 300,
+            title: "Kapitel Material".to_string(),
+            url: "https://moodle.example.edu/mod/folder/view.php?id=300".to_string(),
+            description: Some("Slides and exercises".to_string()),
+            files: vec![
+                FileAttachment {
+                    name: "overview.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/overview.pdf".to_string(),
+                    mime_type: Some("application/pdf".to_string()),
+                    size: Some(1024),
+                    subfolder: None,
+                },
+                FileAttachment {
+                    name: "intro.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/intro.pdf".to_string(),
+                    mime_type: Some("application/pdf".to_string()),
+                    size: Some(2048),
+                    subfolder: Some("Kapitel 1".to_string()),
+                },
+                FileAttachment {
+                    name: "deep-dive.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/deep-dive.pdf".to_string(),
+                    mime_type: Some("application/pdf".to_string()),
+                    size: Some(4096),
+                    subfolder: Some("Kapitel 1/Deep".to_string()),
+                },
+                FileAttachment {
+                    name: "zeta.pdf".to_string(),
+                    url: "https://moodle.example.edu/pluginfile.php/1/zeta.pdf".to_string(),
+                    mime_type: Some("application/pdf".to_string()),
+                    size: Some(8192),
+                    subfolder: Some("Kapitel 2".to_string()),
+                },
+            ],
+            download_zip_url: None,
+        }
+    }
+
+    fn folder_app(detail: FolderDetail) -> App {
+        let mut app = seeded_app();
+        app.course_details
+            .get_mut(&1)
+            .unwrap()
+            .sections[0]
+            .modules
+            .push(sample_module(300, "Folder Material", "folder"));
+        app.module_previews
+            .insert(300, ModulePreview::Folder(detail));
+        app.focus = FocusPane::Modules;
+        app.module_sel = 2;
+        app
+    }
+
+    #[test]
+    fn folder_enter_opens_interactive_browser_at_first_file() {
+        let mut app = folder_app(sample_folder_detail());
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(actions.is_empty());
+        assert!(app.preview.is_none());
+        let browser = app.folder_browser.as_ref().expect("folder browser open");
+        assert_eq!(browser.detail.title, "Kapitel Material");
+        assert_eq!(browser.detail.files.len(), 4);
+        assert_eq!(browser.selected, 0);
+    }
+
+    #[test]
+    fn folder_detail_loaded_from_network_opens_browser() {
+        let mut app = seeded_app();
+        app.course_details
+            .get_mut(&1)
+            .unwrap()
+            .sections[0]
+            .modules
+            .push(sample_module(301, "Async Folder", "folder"));
+        app.focus = FocusPane::Modules;
+        app.module_sel = 2;
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::LoadModuleDetail { module, .. }] if module.cmid == 301
+        ));
+        assert!(app.preview.as_ref().is_some_and(|p| p.loading));
+
+        let mut detail = sample_folder_detail();
+        detail.cmid = 301;
+        let actions = app.handle_msg(AppMsg::ModuleDetailLoaded {
+            cmid: 301,
+            result: Ok(ModulePreview::Folder(detail)),
+        });
+        assert!(actions.is_empty());
+        assert!(app.preview.is_none());
+        let browser = app.folder_browser.as_ref().expect("folder browser open");
+        assert_eq!(browser.selected, 0);
+        assert_eq!(browser.detail.cmid, 301);
+    }
+
+    #[test]
+    fn folder_navigation_keys_clamp_and_handle_nested_files() {
+        let mut app = folder_app(sample_folder_detail());
+        app.handle_key(key(KeyCode::Enter));
+        let selected = |app: &App| app.folder_browser.as_ref().unwrap().selected;
+        assert_eq!(selected(&app), 0);
+
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(selected(&app), 0);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(selected(&app), 1);
+        let file = app
+            .folder_browser
+            .as_ref()
+            .unwrap()
+            .selected_file()
+            .unwrap()
+            .clone();
+        assert_eq!(file.name, "intro.pdf");
+        assert_eq!(file.subfolder.as_deref(), Some("Kapitel 1"));
+
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(selected(&app), 2);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(selected(&app), 3);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(selected(&app), 3);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(selected(&app), 0);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(selected(&app), 3);
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(selected(&app), 0);
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(selected(&app), 0);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(selected(&app), 0);
+    }
+
+    #[test]
+    fn folder_download_targets_exact_selected_file() {
+        let mut app = folder_app(sample_folder_detail());
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        let expected = app
+            .folder_browser
+            .as_ref()
+            .unwrap()
+            .selected_file()
+            .unwrap()
+            .clone();
+        assert_eq!(expected.name, "deep-dive.pdf");
+        let first_url = app.folder_browser.as_ref().unwrap().detail.files[0]
+            .url
+            .clone();
+        assert_ne!(expected.url, first_url, "must not download the first file");
+
+        let actions = app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadUrl { label, url }]
+                if label == &expected.name && url == &expected.url
+        ));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadUrl { label, url }]
+                if label == &expected.name && url == &expected.url
+        ));
+    }
+
+    #[test]
+    fn folder_download_all_emits_entire_folder_command() {
+        let mut app = folder_app(sample_folder_detail());
+        app.handle_key(key(KeyCode::Enter));
+        let expected_destination = crate::config::default_download_dir()
+            .join(crate::sync::sanitize_name("Kapitel Material", 100, "folder"));
+        let actions = app.handle_key(key(KeyCode::Char('a')));
+        match actions.as_slice() {
+            [Action::DownloadFolderAll {
+                label,
+                files,
+                destination,
+            }] => {
+                assert_eq!(label, "Kapitel Material");
+                assert_eq!(files.len(), 4);
+                assert_eq!(files[0].name, "overview.pdf");
+                assert_eq!(files[1].subfolder.as_deref(), Some("Kapitel 1"));
+                assert_eq!(files[3].name, "zeta.pdf");
+                assert_eq!(destination, &expected_destination);
+            }
+            other => panic!("expected DownloadFolderAll, got {other:?}"),
+        }
+        let actions = app.handle_key(key(KeyCode::Char('D')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadFolderAll { files, .. }] if files.len() == 4
+        ));
+    }
+
+    #[test]
+    fn folder_browser_closes_with_esc_or_backspace() {
+        let mut app = folder_app(sample_folder_detail());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.folder_browser.is_some());
+        let actions = app.handle_key(key(KeyCode::Esc));
+        assert!(actions.is_empty());
+        assert!(app.folder_browser.is_none());
+        assert!(app.preview.is_none());
+        assert_eq!(app.focus, FocusPane::Modules);
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.folder_browser.is_some());
+        let actions = app.handle_key(key(KeyCode::Backspace));
+        assert!(actions.is_empty());
+        assert!(app.folder_browser.is_none());
+    }
+
+    #[test]
+    fn folder_browser_help_and_quit_keys_work() {
+        let mut app = folder_app(sample_folder_detail());
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('?')));
+        assert!(app.help_open);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert!(app.folder_browser.is_some());
+
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn folder_download_finished_reports_count_and_destination() {
+        let mut app = seeded_app();
+        app.handle_msg(AppMsg::FolderDownloadFinished {
+            label: "Kapitel Material".to_string(),
+            destination: "/tmp/downloads/Kapitel Material".to_string(),
+            result: Ok((3, 3072)),
+        });
+        assert!(app.status.contains("Downloaded 3 file(s)"));
+        assert!(app.status.contains("Kapitel Material"));
+        assert!(app.status.contains("/tmp/downloads/Kapitel Material"));
     }
 }
 

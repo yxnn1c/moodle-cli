@@ -4,6 +4,10 @@ Fast, read-only **Rust CLI, Ratatui TUI, and MCP server** for Moodle 4.x instanc
 
 Uses standard Moodle session authentication (`MoodleSession` + `sesskey`), Moodle's native `/lib/ajax/service.php` JSON-RPC endpoints (including `core_courseformat_get_state` for full multi-tab / `format-multitopic` / `format-onetopic` course support), and resilient HTML parsers (Boost / Boost Union, English & German UI labels).
 
+> **Choose your flavor:**
+> - **`main` branch (default):** Fast native **Rust CLI + Ratatui TUI + MCP server** (`cargo install --git https://github.com/yxnn1c/moodle-cli`)
+> - **[`python` branch](https://github.com/yxnn1c/moodle-cli/tree/python):** Pure **Python Rich CLI + MCP server** (`uv tool install git+https://github.com/yxnn1c/moodle-cli@python`)
+
 ## Highlights
 
 - **Interactive Ratatui TUI (`moodle` or `moodle tui`)**: browse courses, switch horizontal course section tabs (`Allgemeines | V1 | V2 | ...`), preview assignments/pages/folders/announcements, download files (`d`), and sync courses (`s`) with vim keybindings.
@@ -110,10 +114,11 @@ Example MCP config:
 | `j` / `k` or `↑` / `↓` | Move selection |
 | `h` / `l` or `←` / `→` or `[` / `]` | Switch course section tabs (`Allgemeines`, `V1`, `V2`, ...) |
 | `Tab` | Switch active pane |
-| `Enter` | Open course / inspect module, assignment, or announcement |
+| `Enter` | Open course / interactive folder browser / inspect module, assignment, or announcement |
 | `/` | Live search filter |
 | `f` | Toggle course filter (`inprogress` / `all`) |
-| `d` | Download selected resource into your OS Downloads folder (`~/Downloads`) |
+| `d` | Download selected resource (or highlighted file inside a Folder) into your OS Downloads folder (`~/Downloads`) |
+| `a` / `D` | Inside a Folder: download **all files** (preserving nested subfolders) into `~/Downloads/<folder>/` |
 | `s` | Incrementally sync selected course into `./courses/` |
 | `r` | Refresh current view |
 | `?` | Toggle help overlay |
