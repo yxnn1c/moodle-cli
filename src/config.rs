@@ -201,3 +201,25 @@ pub fn save_password(password: &str) -> Result<PathBuf> {
     )?;
     Ok(path)
 }
+
+/// Resolve the user's standard Downloads directory (respecting `MOODLE_DOWNLOAD_DIR`,
+/// XDG `XDG_DOWNLOAD_DIR`, macOS/Windows Downloads, and falling back to `~/Downloads`).
+pub fn default_download_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("MOODLE_DOWNLOAD_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+                if let Some(home) = dirs::home_dir() {
+                    return home.join(rest);
+                }
+            }
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(dir) = dirs::download_dir() {
+        return dir;
+    }
+    dirs::home_dir()
+        .map(|home| home.join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}

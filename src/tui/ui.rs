@@ -702,7 +702,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         help_line("Enter", "Open course, module preview, deadline, announcement"),
         help_line("/", "Live search filter for courses"),
         help_line("f", "Toggle course filter: inprogress / all"),
-        help_line("d", "Download selected resource/attachment to ./downloads/"),
+        help_line("d", "Download selected resource/attachment to Downloads folder"),
         help_line("s", "Incrementally sync selected course into ./courses/"),
         help_line("r", "Refresh the current view"),
         help_line("PgUp / PgDn, Home / End", "Scroll an open preview"),

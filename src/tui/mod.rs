@@ -238,8 +238,8 @@ async fn run_action(action: Action, client: Arc<Mutex<MoodleClient>>) -> AppMsg 
 }
 
 async fn download_to_downloads(client: &mut MoodleClient, url: &str) -> Result<(String, u64)> {
-    let dir = Path::new("downloads");
-    std::fs::create_dir_all(dir)?;
-    let (path, bytes, _meta) = client.download_file(url, dir).await?;
+    let dir = crate::config::default_download_dir();
+    std::fs::create_dir_all(&dir)?;
+    let (path, bytes, _meta) = client.download_file(url, &dir).await?;
     Ok((path.to_string_lossy().to_string(), bytes))
 }

@@ -61,6 +61,7 @@ moodle sync --all --out ./courses --include-forums
 export MOODLE_URL="https://moodle.example.edu"
 export MOODLE_USERNAME="your-username"
 export MOODLE_PASSWORD="your-password"
+export MOODLE_DOWNLOAD_DIR="$HOME/Downloads" # optional override (auto-detects OS Downloads dir)
 ```
 
 ## Agent Integration (`moodle agent` & `moodle mcp`)
@@ -112,7 +113,7 @@ Example MCP config:
 | `Enter` | Open course / inspect module, assignment, or announcement |
 | `/` | Live search filter |
 | `f` | Toggle course filter (`inprogress` / `all`) |
-| `d` | Download selected resource into `./downloads/` |
+| `d` | Download selected resource into your OS Downloads folder (`~/Downloads`) |
 | `s` | Incrementally sync selected course into `./courses/` |
 | `r` | Refresh current view |
 | `?` | Toggle help overlay |

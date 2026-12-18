@@ -11,6 +11,11 @@ use crate::sync::{sync_course, SyncOptions};
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::{OffsetName, Tz};
 use clap::{Parser, Subcommand, ValueEnum};
+use comfy_table::{
+    modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Attribute, Cell, CellAlignment, Color,
+    ContentArrangement, Table,
+};
+use crossterm::style::Stylize;
 use serde::Serialize;
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
@@ -143,9 +148,9 @@ pub enum Command {
     Download {
         /// Direct Moodle URL or resource cmid
         target: String,
-        /// Output file or directory
-        #[arg(long, short = 'o', default_value = ".")]
-        out: PathBuf,
+        /// Output file or directory (defaults to your OS Downloads folder or MOODLE_DOWNLOAD_DIR)
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -401,7 +406,7 @@ async fn execute_command(command: Command) -> Result<()> {
             target,
             out,
             json: json_out,
-        } => run_download(&target, &out, json_out).await,
+        } => run_download(&target, out.as_deref(), json_out).await,
         Command::Sync {
             course_id,
             all,
@@ -577,28 +582,33 @@ async fn auth_status(no_verify: bool, json_out: bool) -> Result<()> {
     }
 
     let status = if info.logged_in {
-        "Active"
+        style_green("Active")
     } else {
-        "Not logged in"
+        style_yellow("Not logged in")
     };
-    println!("Status:   {status}");
-    println!(
-        "Site:     {} ({})",
-        info.site_name.as_deref().unwrap_or("-"),
-        info.base_url
-    );
-    println!(
-        "User:     {} ({})",
-        info.fullname.as_deref().unwrap_or("-"),
-        info.username.as_deref().unwrap_or("-")
-    );
+    let mut lines = vec![
+        format!("{} {}", style_bold("Status:  "), status),
+        format!(
+            "{} {} {}",
+            style_bold("Site:    "),
+            info.site_name.as_deref().unwrap_or("-"),
+            style_dim(&format!("({})", info.base_url))
+        ),
+        format!(
+            "{} {} {}",
+            style_bold("User:    "),
+            info.fullname.as_deref().unwrap_or("-"),
+            style_dim(&format!("({})", info.username.as_deref().unwrap_or("-")))
+        ),
+    ];
     if let Some(user_id) = info.user_id {
-        println!("User ID:  {user_id}");
+        lines.push(format!("{} {}", style_bold("User ID: "), style_cyan(&user_id.to_string())));
     }
+    print_panel("Moodle Auth", &lines);
     Ok(())
 }
 
-async fn run_download(target: &str, out: &Path, json_out: bool) -> Result<()> {
+async fn run_download(target: &str, out: Option<&Path>, json_out: bool) -> Result<()> {
     let mut client = new_client()?;
     let download_url = if let Ok(cmid) = target.parse::<u64>() {
         match client.resolve_resource(cmid).await? {
@@ -613,11 +623,21 @@ async fn run_download(target: &str, out: &Path, json_out: bool) -> Result<()> {
         target.to_string()
     };
 
-    let raw_out = out.to_string_lossy().to_string();
-    let dest = resolve_output_path(&raw_out);
-    if raw_out.ends_with('/') || raw_out.ends_with('\\') {
-        std::fs::create_dir_all(&dest)?;
-    }
+    let dest = match out {
+        Some(path) => {
+            let raw_out = path.to_string_lossy().to_string();
+            let resolved = resolve_output_path(&raw_out);
+            if raw_out.ends_with('/') || raw_out.ends_with('\\') {
+                std::fs::create_dir_all(&resolved)?;
+            }
+            resolved
+        }
+        None => {
+            let dir = config::default_download_dir();
+            std::fs::create_dir_all(&dir)?;
+            dir
+        }
+    };
     let (saved, nbytes, meta) = client.download_file(&download_url, &dest).await?;
 
     if json_out {
@@ -629,7 +649,12 @@ async fn run_download(target: &str, out: &Path, json_out: bool) -> Result<()> {
         }))?;
         return Ok(());
     }
-    println!("Saved {} ({nbytes} bytes)", saved.display());
+    println!(
+        "{} {} {}",
+        style_green("Saved"),
+        saved.display(),
+        style_dim(&format!("({nbytes} bytes)"))
+    );
     Ok(())
 }
 
@@ -697,35 +722,60 @@ async fn run_sync(
     }
 
     for report in &reports {
-        let mode = if report.dry_run { " (dry-run)" } else { "" };
-        println!("{}{} -> {}", report.course_name, mode, report.output_dir);
+        let mode = if report.dry_run {
+            format!(" {}", style_yellow("(dry-run)"))
+        } else {
+            String::new()
+        };
         println!(
-            "  downloaded={} written={} skipped={} failed={}",
-            report.downloaded, report.written, report.skipped, report.failed
+            "{}{} {} {}  {} {} {} {}",
+            style_bold(&report.course_name),
+            mode,
+            style_dim("->"),
+            style_dim(&report.output_dir),
+            style_green(&format!("downloaded={}", report.downloaded)),
+            style_cyan(&format!("written={}", report.written)),
+            style_dim(&format!("skipped={}", report.skipped)),
+            if report.failed > 0 {
+                style_red(&format!("failed={}", report.failed))
+            } else {
+                style_dim("failed=0")
+            },
         );
         for action in &report.actions {
             if matches!(action.status, SyncStatus::Skipped) {
                 continue;
             }
+            let status_raw = match action.status {
+                SyncStatus::Downloaded => format!("{:<10}", "downloaded"),
+                SyncStatus::Skipped => format!("{:<10}", "skipped"),
+                SyncStatus::Written => format!("{:<10}", "written"),
+                SyncStatus::Failed => format!("{:<10}", "failed"),
+                SyncStatus::DryRun => format!("{:<10}", "dry_run"),
+            };
             let status = match action.status {
-                SyncStatus::Downloaded => "downloaded",
-                SyncStatus::Skipped => "skipped",
-                SyncStatus::Written => "written",
-                SyncStatus::Failed => "failed",
-                SyncStatus::DryRun => "dry_run",
+                SyncStatus::Downloaded => style_green(&status_raw),
+                SyncStatus::Written => style_cyan(&status_raw),
+                SyncStatus::DryRun => style_yellow(&status_raw),
+                SyncStatus::Failed => style_red(&status_raw),
+                SyncStatus::Skipped => style_dim(&status_raw),
             };
             let detail = action
                 .detail
                 .as_deref()
-                .map(|d| format!(" ({d})"))
+                .map(|d| style_dim(&format!(" ({d})")))
                 .unwrap_or_default();
             let bytes = action
                 .bytes
-                .map(|b| format!(" [{b} bytes]"))
+                .map(|b| style_dim(&format!(" [{b} bytes]")))
                 .unwrap_or_default();
             println!(
-                "  {status:<10} {:<12} {}{}{}",
-                action.kind, action.path, detail, bytes
+                "  {} {} {}{}{}",
+                status,
+                style_magenta(&format!("{:<12}", action.kind)),
+                action.path,
+                detail,
+                bytes
             );
         }
     }
@@ -962,28 +1012,131 @@ pub(crate) fn format_due_datetime(
     (formatted, relative, is_past, is_soon)
 }
 
+fn colors_enabled() -> bool {
+    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn style_bold(s: &str) -> String {
+    if colors_enabled() { s.bold().to_string() } else { s.to_string() }
+}
+
+fn style_dim(s: &str) -> String {
+    if colors_enabled() { s.dark_grey().to_string() } else { s.to_string() }
+}
+
+fn style_cyan(s: &str) -> String {
+    if colors_enabled() { s.cyan().to_string() } else { s.to_string() }
+}
+
+fn style_green(s: &str) -> String {
+    if colors_enabled() { s.green().to_string() } else { s.to_string() }
+}
+
+fn style_yellow(s: &str) -> String {
+    if colors_enabled() { s.yellow().to_string() } else { s.to_string() }
+}
+
+fn style_red(s: &str) -> String {
+    if colors_enabled() { s.red().bold().to_string() } else { s.to_string() }
+}
+
+fn style_magenta(s: &str) -> String {
+    if colors_enabled() { s.magenta().to_string() } else { s.to_string() }
+}
+
+fn new_rich_table(headers: &[&str]) -> Table {
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS)
+        .set_content_arrangement(ContentArrangement::Dynamic);
+    let color = colors_enabled();
+    let header_cells: Vec<Cell> = headers
+        .iter()
+        .map(|h| {
+            let mut c = Cell::new(*h);
+            if color {
+                c = c.add_attribute(Attribute::Bold).fg(Color::White);
+            }
+            c
+        })
+        .collect();
+    table.set_header(header_cells);
+    table
+}
+
+fn cell(text: impl Into<String>, fg: Option<Color>, bold: bool, align: Option<CellAlignment>) -> Cell {
+    let mut c = Cell::new(text.into());
+    if let Some(a) = align {
+        c = c.set_alignment(a);
+    }
+    if colors_enabled() {
+        if let Some(color) = fg {
+            c = c.fg(color);
+        }
+        if bold {
+            c = c.add_attribute(Attribute::Bold);
+        }
+    }
+    c
+}
+
+fn print_panel(title: &str, lines: &[String]) {
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS)
+        .set_content_arrangement(ContentArrangement::Dynamic);
+    let mut hdr = Cell::new(title);
+    if colors_enabled() {
+        hdr = hdr.fg(Color::Cyan).add_attribute(Attribute::Bold);
+    }
+    table.set_header(vec![hdr]);
+    table.add_row(vec![Cell::new(lines.join("\n"))]);
+    println!("{table}");
+}
+
+fn print_table_title(title: &str) {
+    println!("{}", style_bold(&style_cyan(title)));
+}
+
 fn print_deadlines(days: i64, tz_name: Option<&str>, events: &[DeadlineEvent]) -> Result<()> {
     let target_tz = resolve_timezone(tz_name)?;
     if events.is_empty() {
-        println!("No upcoming deadlines in the next {days} days.");
+        println!(
+            "{}",
+            style_green(&format!("No upcoming deadlines in the next {days} days."))
+        );
         return Ok(());
     }
 
     let now_utc = Utc::now();
     let tz_label = tz_abbreviation(target_tz, now_utc);
-    let mut rows = Vec::with_capacity(events.len());
+    let mut table = new_rich_table(&["Due", "In", "Course", "Activity", "Type", "CMID"]);
+
     for event in events {
-        let (due_str, rel_str, is_past, _is_soon) = format_due_datetime(
+        let (due_str, rel_str, is_past, is_soon) = format_due_datetime(
             event.due_timestamp,
             event.due_at.as_deref(),
             target_tz,
             now_utc,
         );
         let is_overdue = event.overdue || is_past;
-        let rel_cell = if is_overdue {
-            format!("OVERDUE ({rel_str})")
+        let (due_cell, rel_cell) = if is_overdue {
+            (
+                cell(due_str, Some(Color::Red), true, None),
+                cell(format!("OVERDUE ({rel_str})"), Some(Color::Red), true, None),
+            )
+        } else if is_soon {
+            (
+                cell(due_str, Some(Color::Yellow), false, None),
+                cell(rel_str, Some(Color::Yellow), true, None),
+            )
         } else {
-            rel_str
+            (
+                cell(due_str, Some(Color::Cyan), false, None),
+                cell(rel_str, Some(Color::DarkGrey), false, None),
+            )
         };
         let course = event
             .course_name
@@ -992,166 +1145,203 @@ fn print_deadlines(days: i64, tz_name: Option<&str>, events: &[DeadlineEvent]) -
             .map(one_line)
             .or_else(|| event.course_id.map(|id| id.to_string()))
             .unwrap_or_else(|| "-".to_string());
-        rows.push(vec![
-            due_str,
+        table.add_row(vec![
+            due_cell,
             rel_cell,
-            course,
-            one_line(&event.name),
-            event.modname.clone().unwrap_or_else(|| "-".to_string()),
-            event
-                .cmid
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "-".to_string()),
+            cell(course, None, false, None),
+            cell(one_line(&event.name), None, true, None),
+            cell(
+                event.modname.clone().unwrap_or_else(|| "-".to_string()),
+                Some(Color::Magenta),
+                false,
+                None,
+            ),
+            cell(
+                event
+                    .cmid
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                Some(Color::DarkGrey),
+                false,
+                Some(CellAlignment::Right),
+            ),
         ]);
     }
 
-    let title = format!("Upcoming Deadlines (next {days} days · {tz_label})");
-    print_table(
-        Some(&title),
-        &["Due", "In", "Course", "Activity", "Type", "CMID"],
-        &rows,
-    );
+    print_table_title(&format!("Upcoming Deadlines (next {days} days · {tz_label})"));
+    println!("{table}");
     Ok(())
 }
 
 fn print_courses(classification: &str, courses: &[Course]) {
     if courses.is_empty() {
         println!(
-            "No courses found for filter '{classification}'. Try --filter all."
+            "{}",
+            style_yellow(&format!(
+                "No courses found for filter '{classification}'. Try --filter all."
+            ))
         );
         return;
     }
-    let rows: Vec<Vec<String>> = courses
-        .iter()
-        .map(|course| {
-            let star = if course.is_favourite { "* " } else { "" };
-            let progress = course
-                .progress
-                .map(|p| format!("{p:.0}%"))
-                .unwrap_or_else(|| "-".to_string());
-            let hidden = if course.hidden { " (hidden)" } else { "" };
-            vec![
+    let mut table = new_rich_table(&["ID", "Course", "Category", "Progress"]);
+    for course in courses {
+        let star = if course.is_favourite { "★ " } else { "" };
+        let progress = course
+            .progress
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "-".to_string());
+        let hidden = if course.hidden { " (hidden)" } else { "" };
+        let category = course
+            .category
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(one_line)
+            .unwrap_or_else(|| "-".to_string());
+        table.add_row(vec![
+            cell(
                 course.id.to_string(),
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+            cell(
                 format!("{star}{}{hidden}", one_line(&course.fullname)),
-                course
-                    .category
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(one_line)
-                    .unwrap_or_else(|| "-".to_string()),
+                if course.is_favourite {
+                    Some(Color::Yellow)
+                } else {
+                    None
+                },
+                true,
+                None,
+            ),
+            cell(category, Some(Color::DarkGrey), false, None),
+            cell(
                 progress,
-            ]
-        })
-        .collect();
-    let title = format!("Moodle Courses ({classification})");
-    print_table(
-        Some(&title),
-        &["ID", "Course", "Category", "Progress"],
-        &rows,
-    );
+                Some(Color::Green),
+                false,
+                Some(CellAlignment::Right),
+            ),
+        ]);
+    }
+    print_table_title(&format!("Moodle Courses ({classification})"));
+    println!("{table}");
 }
 
 fn print_course(course: &CourseDetail) {
-    println!("Course #{}: {}", course.id, one_line(&course.fullname));
+    let mut header_lines = vec![style_bold(&one_line(&course.fullname))];
     if let Some(shortname) = course
         .shortname
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Short name: {}", one_line(shortname));
+        header_lines.push(style_dim(&one_line(shortname)));
     }
-    println!("URL: {}", course.url);
+    header_lines.push(style_dim(&course.url));
+    print_panel(&format!("Course #{}", course.id), &header_lines);
+
     if course.sections.is_empty() {
-        println!("No sections found.");
+        println!("{}", style_yellow("No sections found."));
         return;
     }
     for section in &course.sections {
         println!();
-        println!(
-            "{:02}. {}{}",
-            section.section_num,
-            one_line(&section.name),
-            section
-                .id
-                .map(|id| format!(" (section id {id})"))
-                .unwrap_or_default()
-        );
+        let sec_header = format!("{:02}. {}", section.section_num, one_line(&section.name));
+        let sec_id_hint = section
+            .id
+            .map(|id| style_dim(&format!(" (section {id})")))
+            .unwrap_or_default();
+        println!("{}{}", style_bold(&style_cyan(&sec_header)), sec_id_hint);
         if let Some(summary) = section
             .summary
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            println!("    {}", one_line(summary));
+            println!("  {}", style_dim(&one_line(summary)));
         }
         for file in &section.files {
-            println!("    [file] {}  {}", one_line(&file.name), file.url);
+            println!(
+                "  {}  {}  {}",
+                style_green("file"),
+                one_line(&file.name),
+                style_dim(&file.url)
+            );
         }
         for module in &section.modules {
-            let hidden = if module.visible { "" } else { " (hidden)" };
-            println!(
-                "    [{:<10}] cmid={:<7} {}{}",
-                module.modname,
-                module.cmid,
-                one_line(&module.name),
-                hidden
-            );
+            let hidden = if module.visible {
+                String::new()
+            } else {
+                format!(" {}", style_dim("(hidden)"))
+            };
+            let badge = style_magenta(&format!("{:<10}", module.modname));
+            let cmid = style_dim(&format!("cmid={:<6}", module.cmid));
+            println!("  {badge} {cmid} {}{hidden}", one_line(&module.name));
             for file in &module.files {
-                println!("        attachment: {}  {}", one_line(&file.name), file.url);
+                println!(
+                    "    {} {}  {}",
+                    style_green("attachment:"),
+                    one_line(&file.name),
+                    style_dim(&file.url)
+                );
             }
         }
         if section.files.is_empty() && section.modules.is_empty() {
-            println!("    (empty)");
+            println!("  {}", style_dim("(empty)"));
         }
     }
 }
 
 fn print_assignment(detail: &AssignmentDetail) {
-    println!("Assignment #{}: {}", detail.cmid, one_line(&detail.title));
-    println!("URL: {}", detail.url);
+    let mut meta = vec![style_dim(&detail.url)];
     if let Some(course_id) = detail.course_id {
-        println!("Course ID: {course_id}");
+        meta.push(format!("{} {}", style_bold("Course ID:"), course_id));
     }
     if let Some(due) = detail
         .due_date
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Due: {due}");
+        meta.push(format!("{} {}", style_bold("Due:"), style_cyan(due)));
     }
     if let Some(remaining) = detail
         .time_remaining
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Remaining: {remaining}");
+        meta.push(format!("{} {}", style_bold("Remaining:"), remaining));
     }
     if let Some(status) = detail
         .submission_status
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Submission: {status}");
+        meta.push(format!("{} {}", style_bold("Submission:"), status));
     }
     if let Some(status) = detail
         .grading_status
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Grading: {status}");
+        meta.push(format!("{} {}", style_bold("Grading:"), status));
     }
     if let Some(modified) = detail
         .last_modified
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Last modified: {modified}");
+        meta.push(format!("{} {}", style_bold("Last modified:"), modified));
     }
+    print_panel(&format!("{} (cmid={})", one_line(&detail.title), detail.cmid), &meta);
+
     if !detail.status_rows.is_empty() {
-        println!();
-        println!("Status details:");
+        let mut table = new_rich_table(&["Field", "Value"]);
         for (key, value) in &detail.status_rows {
-            println!("  {key}: {value}");
+            table.add_row(vec![
+                cell(key, Some(Color::Cyan), true, None),
+                cell(value, None, false, None),
+            ]);
         }
+        println!();
+        println!("{table}");
     }
     if !detail.description.trim().is_empty() {
         println!();
@@ -1159,119 +1349,140 @@ fn print_assignment(detail: &AssignmentDetail) {
     }
     if !detail.attachments.is_empty() {
         println!();
-        println!("Attachments:");
+        println!("{}", style_bold("Attachments:"));
         for att in &detail.attachments {
-            println!("  - {}  {}", att.name, att.url);
+            println!("  - {}  {}", style_green(&att.name), style_dim(&att.url));
         }
     }
 }
 
 fn print_page(page: &PageDetail) {
-    println!("Page #{}: {}", page.cmid, one_line(&page.title));
-    println!("URL: {}", page.url);
+    print_panel(
+        &format!("{} (cmid={})", one_line(&page.title), page.cmid),
+        &[style_dim(&page.url)],
+    );
     if !page.content_markdown.trim().is_empty() {
         println!();
         println!("{}", page.content_markdown);
     }
     if !page.attachments.is_empty() {
         println!();
-        println!("Attachments:");
+        println!("{}", style_bold("Attachments:"));
         for att in &page.attachments {
-            println!("  - {}  {}", att.name, att.url);
+            println!("  - {}  {}", style_green(&att.name), style_dim(&att.url));
         }
     }
 }
 
 fn print_folder(folder: &FolderDetail) {
-    println!("Folder #{}: {}", folder.cmid, one_line(&folder.title));
-    println!("URL: {}", folder.url);
+    let mut header = vec![style_dim(&folder.url)];
     if let Some(desc) = folder
         .description
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("{}", one_line(desc));
+        header.push(one_line(desc));
     }
     if let Some(zip) = folder
         .download_zip_url
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        println!("Download all: {zip}");
+        header.push(format!("{} {}", style_bold("Download ZIP:"), style_dim(zip)));
     }
+    print_panel(&format!("{} (cmid={})", one_line(&folder.title), folder.cmid), &header);
+
     if folder.files.is_empty() {
-        println!("No files found.");
+        println!("{}", style_yellow("No files found."));
         return;
     }
-    let rows: Vec<Vec<String>> = folder
-        .files
-        .iter()
-        .map(|file| {
-            vec![
+    let mut table = new_rich_table(&["Subfolder", "File", "Size", "URL"]);
+    for file in &folder.files {
+        table.add_row(vec![
+            cell(
                 file.subfolder
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| ".".to_string()),
-                one_line(&file.name),
+                Some(Color::DarkGrey),
+                false,
+                None,
+            ),
+            cell(one_line(&file.name), None, true, None),
+            cell(
                 file.size
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "-".to_string()),
-                file.url.clone(),
-            ]
-        })
-        .collect();
-    print_table(
-        Some(&format!("Files ({})", folder.files.len())),
-        &["Subfolder", "File", "Size", "URL"],
-        &rows,
-    );
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+            cell(file.url.clone(), Some(Color::DarkGrey), false, None),
+        ]);
+    }
+    println!("{table}");
 }
 
 fn print_forums(course_id: u64, forums: &[ForumSummary]) {
     if forums.is_empty() {
-        println!("No forums found in this course.");
+        println!("{}", style_yellow("No forums found in this course."));
         return;
     }
-    let rows: Vec<Vec<String>> = forums
-        .iter()
-        .map(|forum| {
-            vec![
+    let mut table = new_rich_table(&["CMID", "Name", "Announcements"]);
+    for forum in forums {
+        table.add_row(vec![
+            cell(
                 forum.cmid.to_string(),
-                one_line(&forum.name),
-                if forum.is_announcements {
-                    "yes".to_string()
-                } else {
-                    "-".to_string()
-                },
-            ]
-        })
-        .collect();
-    print_table(
-        Some(&format!("Forums (Course #{course_id})")),
-        &["CMID", "Name", "Announcements"],
-        &rows,
-    );
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+            cell(one_line(&forum.name), None, true, None),
+            if forum.is_announcements {
+                cell("yes", Some(Color::Green), true, None)
+            } else {
+                cell("-", Some(Color::DarkGrey), false, None)
+            },
+        ]);
+    }
+    print_table_title(&format!("Forums (Course #{course_id})"));
+    println!("{table}");
 }
 
 fn print_forum_discussions(forum_cmid: u64, discussions: &[ForumDiscussionSummary]) {
     if discussions.is_empty() {
-        println!("No discussions found.");
+        println!("{}", style_yellow("No discussions found."));
         return;
     }
-    let rows: Vec<Vec<String>> = discussions
-        .iter()
-        .map(|discussion| {
-            let pin = if discussion.pinned { "[pinned] " } else { "" };
-            vec![
+    let mut table = new_rich_table(&["ID", "Subject", "Author", "Last Post", "Replies"]);
+    for discussion in discussions {
+        let pin = if discussion.pinned { "📌 " } else { "" };
+        table.add_row(vec![
+            cell(
                 discussion.id.to_string(),
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+            cell(
                 format!("{pin}{}", one_line(&discussion.subject)),
+                None,
+                true,
+                None,
+            ),
+            cell(
                 discussion
                     .author
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| "-".to_string()),
+                None,
+                false,
+                None,
+            ),
+            cell(
                 discussion
                     .last_post
                     .as_deref()
@@ -1279,23 +1490,30 @@ fn print_forum_discussions(forum_cmid: u64, discussions: &[ForumDiscussionSummar
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| "-".to_string()),
+                Some(Color::DarkGrey),
+                false,
+                None,
+            ),
+            cell(
                 discussion
                     .replies
                     .map(|r| r.to_string())
                     .unwrap_or_else(|| "-".to_string()),
-            ]
-        })
-        .collect();
-    print_table(
-        Some(&format!("Forum Discussions (cmid={forum_cmid})")),
-        &["ID", "Subject", "Author", "Last Post", "Replies"],
-        &rows,
-    );
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+        ]);
+    }
+    print_table_title(&format!("Forum Discussions (cmid={forum_cmid})"));
+    println!("{table}");
 }
 
 fn print_discussion(detail: &ForumDiscussionDetail) {
-    println!("Discussion #{}: {}", detail.id, one_line(&detail.subject));
-    println!("URL: {}", detail.url);
+    print_panel(
+        &format!("Discussion #{}", detail.id),
+        &[style_bold(&one_line(&detail.subject)), style_dim(&detail.url)],
+    );
     for post in &detail.posts {
         println!();
         let subject = if post.subject.trim().is_empty() {
@@ -1308,98 +1526,84 @@ fn print_discussion(detail: &ForumDiscussionDetail) {
             .flatten()
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
-            .join(" - ");
+            .join(" — ");
         if meta.is_empty() {
-            println!("{}", one_line(subject));
+            println!("{}", style_bold(&style_cyan(&one_line(subject))));
         } else {
-            println!("{}  ({meta})", one_line(subject));
+            println!(
+                "{}  {}",
+                style_bold(&style_cyan(&one_line(subject))),
+                style_dim(&meta)
+            );
         }
         if !post.body_markdown.trim().is_empty() {
             println!("{}", post.body_markdown);
         }
         for att in &post.attachments {
-            println!("  attachment: {}  {}", att.name, att.url);
+            println!(
+                "  {} {}  {}",
+                style_green("attachment:"),
+                att.name,
+                style_dim(&att.url)
+            );
         }
     }
 }
 
 fn print_announcements(items: &[ForumDiscussionSummary]) {
     if items.is_empty() {
-        println!("No announcements found.");
+        println!("{}", style_yellow("No announcements found."));
         return;
     }
-    let rows: Vec<Vec<String>> = items
-        .iter()
-        .map(|item| {
-            vec![
+    let mut table = new_rich_table(&["ID", "Course", "Subject", "Author", "Date"]);
+    for item in items {
+        table.add_row(vec![
+            cell(
                 item.id.to_string(),
+                Some(Color::Cyan),
+                false,
+                Some(CellAlignment::Right),
+            ),
+            cell(
                 item.course_name
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| "-".to_string()),
-                one_line(&item.subject),
+                None,
+                false,
+                None,
+            ),
+            cell(one_line(&item.subject), None, true, None),
+            cell(
                 item.author
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| "-".to_string()),
+                None,
+                false,
+                None,
+            ),
+            cell(
                 item.last_post
                     .as_deref()
                     .or(item.created.as_deref())
                     .filter(|s| !s.trim().is_empty())
                     .map(one_line)
                     .unwrap_or_else(|| "-".to_string()),
-            ]
-        })
-        .collect();
-    print_table(
-        Some("Recent Announcements"),
-        &["ID", "Course", "Subject", "Author", "Date"],
-        &rows,
-    );
+                Some(Color::DarkGrey),
+                false,
+                None,
+            ),
+        ]);
+    }
+    print_table_title("Recent Announcements");
+    println!("{table}");
 }
 
 fn one_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn print_table(title: Option<&str>, headers: &[&str], rows: &[Vec<String>]) {
-    if let Some(title) = title {
-        println!("{title}");
-    }
-    let cols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate().take(cols) {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let render = |cells: &[String]| -> String {
-        let mut line = String::new();
-        for index in 0..cols {
-            let cell = cells.get(index).map(String::as_str).unwrap_or("");
-            let pad = widths[index].saturating_sub(cell.chars().count());
-            line.push_str(cell);
-            if index + 1 < cols {
-                line.push_str(&" ".repeat(pad));
-                line.push_str("  ");
-            }
-        }
-        line.trim_end().to_string()
-    };
-    let header_cells: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
-    let header_line = render(&header_cells);
-    let separator = widths
-        .iter()
-        .map(|w| "-".repeat(*w))
-        .collect::<Vec<_>>()
-        .join("  ");
-    println!("{}", header_line.trim_end());
-    println!("{}", separator.trim_end());
-    for row in rows {
-        println!("{}", render(row));
-    }
 }
 
 #[cfg(test)]

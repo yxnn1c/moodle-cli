@@ -328,6 +328,7 @@ impl App {
         self.active_section_modules().get(self.module_sel)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn active_section_tabs(&self) -> Vec<SectionTab> {
         self.active_course_detail()
             .map(section_tabs_for)
