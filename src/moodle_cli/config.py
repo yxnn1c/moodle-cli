@@ -156,3 +156,31 @@ def clear_password() -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def default_download_dir() -> Path:
+    """Resolve the standard OS Downloads directory.
+
+    Respects `MOODLE_DOWNLOAD_DIR`, then XDG `XDG_DOWNLOAD_DIR` from user-dirs.dirs,
+    then falls back to `~/Downloads`.
+    """
+    custom = os.environ.get("MOODLE_DOWNLOAD_DIR", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    config_base = Path(xdg_config).expanduser() if xdg_config else Path.home() / ".config"
+    dirs_file = config_base / "user-dirs.dirs"
+    try:
+        for line in dirs_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("XDG_DOWNLOAD_DIR="):
+                continue
+            raw = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+            home = str(Path.home())
+            raw = raw.replace("$HOME", home).replace("${HOME}", home)
+            if raw and raw != "$HOME/":
+                return Path(raw).expanduser()
+    except OSError:
+        pass
+    return Path.home() / "Downloads"

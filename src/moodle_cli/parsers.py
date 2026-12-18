@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -757,6 +758,372 @@ def parse_discussion_posts(html: str, discussion_id: int, base_url: str) -> Foru
         subject=subject or f"Discussion {discussion_id}",
         url=f"{base_url}/mod/forum/discuss.php?d={discussion_id}",
         posts=posts,
+    )
+
+
+def _to_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value >= 0 else None
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed.isdigit():
+            return int(trimmed)
+    return None
+
+
+def _to_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"1", "true", "yes", "on"}:
+            return True
+        if low in {"0", "false", "no", "off", ""}:
+            return False
+    return None
+
+
+def _str_field(mapping: dict[str, Any], key: str) -> str | None:
+    value = mapping.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _normalize_courseformat_state(state_data: Any) -> dict[str, Any]:
+    """Unwrap JSON strings, {"state": ...} and {"data": ...} wrappers around course state."""
+    value = state_data
+    for _ in range(8):
+        if isinstance(value, str):
+            trimmed = value.strip()
+            if not trimmed:
+                return {}
+            try:
+                value = json.loads(trimmed)
+            except json.JSONDecodeError:
+                return {}
+            continue
+        if isinstance(value, dict):
+            if "section" in value or "cm" in value:
+                return value
+            if "state" in value:
+                value = value["state"]
+                continue
+            if "data" in value:
+                value = value["data"]
+                continue
+            return value
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _collect_mapping_values(value: Any) -> list[tuple[str | None, dict[str, Any]]]:
+    if isinstance(value, list):
+        return [(None, item) for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        return [(str(k), item) for k, item in value.items() if isinstance(item, dict)]
+    return []
+
+
+def _merge_files(base: list[FileAttachment], extra: list[FileAttachment]) -> list[FileAttachment]:
+    merged = list(base)
+    seen = {f.url for f in merged}
+    for file in extra:
+        if file.url not in seen:
+            seen.add(file.url)
+            merged.append(file)
+    return merged
+
+
+def parse_courseformat_state(
+    state_data: Any,
+    course_id: int,
+    course_fullname: str,
+    base_url: str,
+) -> CourseDetail:
+    """Parse `core_courseformat_get_state` AJAX output into a CourseDetail.
+
+    Handles tabbed course formats such as `format-multitopic` and `format-onetopic`
+    where only part of the course is rendered in the HTML page. Prefers the canonical
+    `cm["module"]` machine name over the localized `cm["modname"]`.
+    """
+    state = _normalize_courseformat_state(state_data)
+
+    fullname = (course_fullname or "").strip()
+    course_info = state.get("course")
+    if not isinstance(course_info, dict):
+        course_info = {}
+    if not fullname:
+        raw_name = course_info.get("fullname")
+        if isinstance(raw_name, str) and raw_name.strip():
+            fullname = raw_name.strip()
+        else:
+            fullname = f"Course {course_id}"
+
+    shortname: str | None = None
+    raw_shortname = course_info.get("shortname")
+    if isinstance(raw_shortname, str) and raw_shortname.strip():
+        shortname = raw_shortname.strip()
+
+    base = base_url.strip().rstrip("/")
+
+    cm_map: dict[int, dict[str, Any]] = {}
+    cm_order: list[int] = []
+    for key, cm in _collect_mapping_values(state.get("cm")):
+        cmid = _to_int(cm.get("id"))
+        if cmid is None and key is not None and key.isdigit():
+            cmid = int(key)
+        if cmid is None:
+            continue
+
+        module_field = _str_field(cm, "module")
+        module_field = module_field.strip() if module_field and module_field.strip() else None
+        modname_field = _str_field(cm, "modname")
+        modname_field = modname_field.strip() if modname_field and modname_field.strip() else None
+        url_raw = _str_field(cm, "url")
+        url_raw = url_raw.strip() if url_raw and url_raw.strip() else None
+        url_derived = _extract_modname_from_url(url_raw) if url_raw else None
+
+        canonical = module_field or url_derived or modname_field or "unknown"
+
+        raw_name = _str_field(cm, "name")
+        name = _clean_ws(raw_name) if raw_name else ""
+        if not name:
+            name = f"{canonical} {cmid}"
+
+        if url_raw:
+            url = urljoin(f"{base}/", url_raw) if base else url_raw
+        elif canonical != "unknown":
+            url = f"{base}/mod/{canonical}/view.php?id={cmid}"
+        else:
+            url = ""
+
+        visible_opt = _to_bool(cm.get("visible"))
+        uservisible_opt = _to_bool(cm.get("uservisible"))
+        visible = (True if visible_opt is None else visible_opt) and (
+            True if uservisible_opt is None else uservisible_opt
+        )
+
+        module = CourseModule(
+            cmid=cmid,
+            name=name,
+            modname=canonical,
+            url=url,
+            description=None,
+            visible=visible,
+            files=[],
+        )
+
+        cm_order.append(cmid)
+        cm_map[cmid] = {
+            "module": module,
+            "section_id": _to_int(cm.get("sectionid")),
+            "section_number": _to_int(cm.get("sectionnumber")),
+        }
+
+    raw_sections: list[dict[str, Any]] = []
+    for idx, (_key, section) in enumerate(_collect_mapping_values(state.get("section"))):
+        sec_id = _to_int(section.get("id"))
+        number = _to_int(section.get("number"))
+        if number is None:
+            number = idx
+        title_field = _str_field(section, "title") or _str_field(section, "name")
+        title = _clean_ws(title_field) if title_field else ""
+        if not title:
+            title = f"Section {number}"
+
+        cmlist: list[int] = []
+        raw_cmlist = section.get("cmlist")
+        if isinstance(raw_cmlist, list):
+            for entry in raw_cmlist:
+                cmid = _to_int(entry)
+                if cmid is not None:
+                    cmlist.append(cmid)
+
+        summary_raw = section.get("summary")
+        if summary_raw is None:
+            summary_raw = section.get("summarytext")
+        summary: str | None = None
+        if isinstance(summary_raw, str) and summary_raw.strip():
+            summary_md = html_to_markdown(summary_raw, base_url)
+            if summary_md:
+                summary = summary_md
+
+        raw_sections.append(
+            {
+                "id": sec_id,
+                "number": number,
+                "title": title,
+                "cmlist": cmlist,
+                "summary": summary,
+                "original_index": idx,
+            }
+        )
+    raw_sections.sort(key=lambda s: (s["number"], s["original_index"]))
+
+    sections: list[CourseSection] = []
+    placed: set[int] = set()
+    for raw in raw_sections:
+        modules: list[CourseModule] = []
+        for cmid in raw["cmlist"]:
+            raw_cm = cm_map.get(cmid)
+            if raw_cm and cmid not in placed:
+                placed.add(cmid)
+                modules.append(raw_cm["module"])
+        # Catch any modules missing from cmlist that explicitly belong to this section.
+        for cmid in cm_order:
+            if cmid in placed:
+                continue
+            raw_cm = cm_map.get(cmid)
+            if not raw_cm:
+                continue
+            same_id = raw["id"] is not None and raw_cm["section_id"] == raw["id"]
+            same_number = raw_cm["section_number"] == raw["number"]
+            if same_id or same_number:
+                placed.add(cmid)
+                modules.append(raw_cm["module"])
+
+        sections.append(
+            CourseSection(
+                id=raw["id"],
+                section_num=raw["number"],
+                name=raw["title"],
+                summary=raw["summary"],
+                modules=modules,
+                files=[],
+            )
+        )
+
+    return CourseDetail(
+        id=int(course_id),
+        fullname=fullname,
+        shortname=shortname,
+        url=f"{base}/course/view.php?id={course_id}",
+        sections=sections,
+    )
+
+
+def merge_course_details(ajax_course: CourseDetail, html_course: CourseDetail) -> CourseDetail:
+    """Merge AJAX course state (all sections/tabs) with rich HTML details.
+
+    Sections and modules come from the AJAX state so tabbed formats (`format-multitopic`,
+    `format-onetopic`) do not lose tabs. Section summaries, section files, module
+    descriptions, and module files are enriched from the HTML course page.
+    """
+    placeholder = f"Course {ajax_course.id}"
+    html_name = (html_course.fullname or "").strip()
+    ajax_name = (ajax_course.fullname or "").strip()
+    if html_name and html_name != placeholder:
+        fullname = html_name
+    elif ajax_name:
+        fullname = ajax_name
+    elif html_name:
+        fullname = html_name
+    else:
+        fullname = placeholder
+
+    shortname = ajax_course.shortname or html_course.shortname
+    url = html_course.url if not (ajax_course.url or "").strip() else ajax_course.url
+
+    if not ajax_course.sections:
+        return CourseDetail(
+            id=ajax_course.id,
+            fullname=fullname,
+            shortname=shortname,
+            url=url,
+            sections=list(html_course.sections),
+        )
+
+    sections: list[CourseSection] = []
+    for sec in ajax_course.sections:
+        html_sec = next(
+            (h for h in html_course.sections if h.section_num == sec.section_num),
+            None,
+        )
+        if html_sec is None and sec.id is not None:
+            html_sec = next((h for h in html_course.sections if h.id == sec.id), None)
+        if html_sec is None:
+            sections.append(sec)
+            continue
+
+        fallback_name = f"Section {sec.section_num}"
+        if not (sec.name or "").strip() or sec.name == fallback_name:
+            name = html_sec.name if (html_sec.name or "").strip() else sec.name
+        else:
+            name = sec.name
+
+        summary = (
+            html_sec.summary
+            if not (sec.summary or "").strip()
+            else sec.summary
+        )
+        files = _merge_files(sec.files, html_sec.files)
+
+        modules: list[CourseModule] = []
+        for module in sec.modules:
+            html_mod = next(
+                (hm for hm in html_sec.modules if hm.cmid == module.cmid),
+                None,
+            )
+            if html_mod is None:
+                modules.append(module)
+                continue
+
+            default_name = f"{module.modname} {module.cmid}"
+            if not (module.name or "").strip() or module.name == default_name:
+                mod_name = html_mod.name if (html_mod.name or "").strip() else module.name
+            else:
+                mod_name = module.name
+
+            if not (module.modname or "").strip() or module.modname == "unknown":
+                modname = (
+                    html_mod.modname
+                    if (html_mod.modname or "").strip()
+                    else module.modname
+                )
+            else:
+                modname = module.modname
+
+            mod_url = html_mod.url if not (module.url or "").strip() else module.url
+            description = (
+                html_mod.description
+                if not (module.description or "").strip()
+                else module.description
+            )
+            mod_files = _merge_files(module.files, html_mod.files)
+            modules.append(
+                CourseModule(
+                    cmid=module.cmid,
+                    name=mod_name,
+                    modname=modname,
+                    url=mod_url,
+                    description=description,
+                    visible=module.visible,
+                    files=mod_files,
+                )
+            )
+
+        sections.append(
+            CourseSection(
+                id=sec.id,
+                section_num=sec.section_num,
+                name=name,
+                summary=summary,
+                modules=modules,
+                files=files,
+            )
+        )
+
+    return CourseDetail(
+        id=ajax_course.id,
+        fullname=fullname,
+        shortname=shortname,
+        url=url,
+        sections=sections,
     )
 
 

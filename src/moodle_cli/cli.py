@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .client import MoodleAuthError, MoodleClient, MoodleError
-from .config import clear_session, get_config_dir, load_config
+from .config import clear_session, default_download_dir, get_config_dir, load_config
 from .mcp_server import run_mcp_server
 from .sync import sync_course
 
@@ -559,7 +559,14 @@ def cmd_announcements(
 @app.command("download")
 def cmd_download(
     target: Annotated[str, typer.Argument(help="Direct Moodle URL or resource cmid")],
-    out: Annotated[Path, typer.Option("--out", "-o", help="Output file or directory")] = Path("."),
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            "-o",
+            help="Output file or directory (defaults to your OS Downloads folder or MOODLE_DOWNLOAD_DIR)",
+        ),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Output JSON")] = False,
 ) -> None:
     """Download a single Moodle file by URL or resource cmid."""
@@ -572,10 +579,10 @@ def cmd_download(
                 download_url = att.url
             else:
                 download_url = target
-            dest = out.expanduser().resolve()
-            if dest.exists() and dest.is_dir():
-                target_path = dest
-            elif str(out).endswith("/"):
+            use_default_dir = out is None
+            raw_out = out if out is not None else default_download_dir()
+            dest = raw_out.expanduser().resolve()
+            if use_default_dir or (dest.exists() and dest.is_dir()) or str(raw_out).endswith("/"):
                 dest.mkdir(parents=True, exist_ok=True)
                 target_path = dest
             else:

@@ -1,12 +1,16 @@
-# moodle-cli
+# moodle-cli (Python branch)
+
+> **This is the `python` branch** — the pure **Python Rich CLI + MCP server** implementation.
+> Looking for the **Rust CLI + Ratatui TUI + MCP** version? Use the [`main` branch](https://github.com/yxnn1c/moodle-cli/tree/main).
 
 Read-only **CLI & MCP server** for Moodle 4.x instances — designed to work even when **Moodle Mobile Web Services (`wstoken`) are disabled**.
 
-Uses standard Moodle session authentication (`MoodleSession` + `sesskey`), Moodle's native `/lib/ajax/service.php` JSON-RPC endpoints, and resilient HTML parsers (Boost / Boost Union, English & German UI labels).
+Uses standard Moodle session authentication (`MoodleSession` + `sesskey`), Moodle's native `/lib/ajax/service.php` JSON-RPC endpoints (including `core_courseformat_get_state` for full multi-tab / `format-multitopic` / `format-onetopic` course support), and resilient HTML parsers (Boost / Boost Union, English & German UI labels).
 
 ## Features
 
 - **No mobile token required**: authenticates via standard `/login/index.php` form (`logintoken` + session cookie) with optional automatic session refresh.
+- **All Moodle 4.x course formats**: merges `core_courseformat_get_state` AJAX state with course HTML so tabbed formats (`format-multitopic`, `format-onetopic`, tiles, etc.) expose every section and module.
 - **CLI-first with `--json`**: human-readable Rich tables by default, clean JSON output on every command for scripts and AI agents.
 - **Built-in MCP server (`moodle mcp`)**: exposes the same read-only core over stdio for Claude, Cursor, Antigravity, or any MCP client.
 - **Incremental local course sync**: downloads PDFs, folders (preserving subfolders), assignments (with `assignment.md`), pages (as Markdown), links, and optional forum discussions — skipping unchanged files via `.moodle-sync.json`, `ETag`, and `Last-Modified`.
@@ -17,13 +21,13 @@ Uses standard Moodle session authentication (`MoodleSession` + `sesskey`), Moodl
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv tool install git+https://github.com/yxnn1c/moodle-cli
+uv tool install git+https://github.com/yxnn1c/moodle-cli@python
 ```
 
-Or install from a local clone:
+Or install from a local clone of the `python` branch:
 
 ```bash
-git clone https://github.com/yxnn1c/moodle-cli.git
+git clone --branch python https://github.com/yxnn1c/moodle-cli.git
 cd moodle-cli
 uv tool install --editable .
 ```
@@ -63,7 +67,11 @@ Instead of saving a password on disk, you can pass credentials via environment v
 export MOODLE_URL="https://moodle.example.edu"
 export MOODLE_USERNAME="your-username"
 export MOODLE_PASSWORD="your-password"
+export MOODLE_DOWNLOAD_DIR="$HOME/Downloads" # optional override (defaults to your OS Downloads folder)
 ```
+
+`moodle download <cmid>` saves into your OS Downloads directory by default (`MOODLE_DOWNLOAD_DIR`,
+XDG `XDG_DOWNLOAD_DIR`, or `~/Downloads`). Pass `--out <path>` to choose a specific file or directory.
 
 ## MCP Server
 

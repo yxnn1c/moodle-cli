@@ -43,8 +43,10 @@ from .parsers import (
     extract_user_fullname,
     html_to_markdown,
     is_login_page,
+    merge_course_details,
     parse_assignment_page,
     parse_course_page,
+    parse_courseformat_state,
     parse_courses_fallback_html,
     parse_discussion_posts,
     parse_folder_module,
@@ -425,9 +427,22 @@ class MoodleClient:
             ]
 
     def get_course(self, course_id: int) -> CourseDetail:
-        """Fetch full course sections, activities, descriptions, and inline files."""
+        """Fetch full course sections, activities, descriptions, and inline files.
+
+        Merges `core_courseformat_get_state` AJAX state (all tabs/sections, including
+        `format-multitopic` / `format-onetopic`) with the course page HTML (summaries,
+        descriptions, inline files). Falls back to HTML-only if AJAX is unavailable.
+        """
         resp = self._get_page(f"/course/view.php?id={course_id}")
-        return parse_course_page(resp.text, course_id, self.base_url)
+        html_course = parse_course_page(resp.text, course_id, self.base_url)
+        try:
+            state = self.ajax_call("core_courseformat_get_state", {"courseid": course_id})
+            ajax_course = parse_courseformat_state(
+                state, course_id, html_course.fullname, self.base_url
+            )
+            return merge_course_details(ajax_course, html_course)
+        except (MoodleError, httpx.HTTPError):
+            return html_course
 
     def get_deadlines(
         self,
