@@ -606,8 +606,14 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         " Type to filter live  ·  Enter keep filter  ·  Esc clear search"
     } else if app.folder_browser.is_some() {
         " j/k: navigate  d/Enter: download file  a: download all  Esc: back  ?: help  q: quit"
-    } else if app.preview.is_some() {
-        " j/k or PgUp/PgDn scroll  ·  d download attachment  ·  Esc close preview"
+    } else if let Some(preview) = app.preview.as_ref() {
+        if preview.attachments.len() > 1 {
+            " j/k: scroll · d: download file · a: download all · Tab: select file · Esc: close preview"
+        } else if preview.attachments.len() == 1 {
+            " j/k: scroll · d: download file · a: download all · Esc: close preview"
+        } else {
+            " j/k: scroll · Esc: close preview"
+        }
     } else {
         " 1-3 tabs · j/k move · h/l section · Tab focus · Enter open · d download · s sync · / search · f filter · r refresh · ? help · q quit"
     };
@@ -632,10 +638,36 @@ fn render_preview(frame: &mut Frame, app: &App, preview: &Preview, area: Rect) {
         )));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
+
+    let attachment_count = preview.attachments.len();
+    let has_attachments = attachment_count > 0;
+    let body_area;
+    let attachments_area;
+    let footer_area;
+    if has_attachments {
+        let desired = (attachment_count.min(5) as u16) + 2;
+        let available = inner.height.saturating_sub(2).max(1);
+        let attachments_height = desired.min(available);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(attachments_height),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        body_area = rows[0];
+        attachments_area = Some(rows[1]);
+        footer_area = rows[2];
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        body_area = rows[0];
+        attachments_area = None;
+        footer_area = rows[1];
+    }
 
     if preview.loading {
         let line = Line::from(vec![
@@ -645,25 +677,80 @@ fn render_preview(frame: &mut Frame, app: &App, preview: &Preview, area: Rect) {
                 Style::default().fg(ACCENT_ALT),
             ),
         ]);
-        frame.render_widget(Paragraph::new(line), rows[0]);
+        frame.render_widget(Paragraph::new(line), body_area);
     } else {
         let lines: Vec<Line> = preview.lines.iter().map(|raw| preview_line(raw)).collect();
         let paragraph = Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
             .scroll((preview.scroll, 0));
-        frame.render_widget(paragraph, rows[0]);
+        frame.render_widget(paragraph, body_area);
     }
 
-    let has_attachment = !preview.attachments.is_empty();
-    let hint = if has_attachment {
-        " j/k or PgUp/PgDn scroll  ·  d download first attachment  ·  Esc close "
+    if let Some(area) = attachments_area {
+        render_preview_attachments(frame, preview, area);
+    }
+
+    let hint = if attachment_count > 1 {
+        " j/k: scroll · d: download file · a: download all · Tab: select file · Esc: close "
+    } else if attachment_count == 1 {
+        " j/k: scroll · d: download file · a: download all · Esc: close "
     } else {
-        " j/k or PgUp/PgDn scroll  ·  Esc close "
+        " j/k: scroll · Esc: close "
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(MUTED)))),
-        rows[1],
+        footer_area,
     );
+}
+
+fn render_preview_attachments(frame: &mut Frame, preview: &Preview, area: Rect) {
+    let count = preview.attachments.len();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(WARN))
+        .title(Line::from(Span::styled(
+            format!(" Attachments ({count}) "),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 || count == 0 {
+        return;
+    }
+
+    let visible = inner.height as usize;
+    let selected = preview.selected_attachment.min(count - 1);
+    let start = if visible == 0 || selected < visible {
+        0
+    } else {
+        selected + 1 - visible
+    };
+    let mut lines = Vec::new();
+    for (idx, attachment) in preview
+        .attachments
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+    {
+        let is_selected = idx == selected;
+        let marker = if is_selected { "▶" } else { " " };
+        let size = attachment
+            .size
+            .map(|bytes| format!(" ({})", format_bytes(bytes)))
+            .unwrap_or_default();
+        let text = format!(" {marker} [{}] {}{}", idx + 1, attachment.name, size);
+        let style = if is_selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 fn preview_line(raw: &str) -> Line<'static> {
@@ -830,6 +917,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
         help_line("s", "Incrementally sync selected course into ./courses/"),
         help_line("r", "Refresh the current view"),
         help_line("PgUp / PgDn, Home / End", "Scroll an open preview"),
+        help_line("Preview: d / Enter", "Download selected attachment into Downloads folder"),
+        help_line("Preview: a / D", "Download all preview attachments into Downloads folder"),
+        help_line("Preview: Tab / BackTab", "Cycle selected preview attachment ([ ] / n p also work)"),
         help_line("Folder: j/k, Up/Down", "Navigate files in the Folder Browser"),
         help_line("Folder: g/G, Home/End", "Jump to first / last file in folder"),
         help_line("Folder: d / Enter", "Download selected file into Downloads folder"),
@@ -1133,6 +1223,7 @@ mod tests {
                 size: Some(1024),
                 subfolder: None,
             }],
+            selected_attachment: 0,
             scroll: 0,
             loading: false,
             source: PreviewSource::Static,
@@ -1140,14 +1231,111 @@ mod tests {
         let text = render_to_string(&app, 120, 30);
         assert!(text.contains("Homework 1"));
         assert!(text.contains("Body line for preview"));
-        assert!(text.contains("d download first attachment"));
+        assert!(text.contains("Attachments (1)"));
+        assert!(text.contains("▶ [1] task.pdf"));
+        assert!(text.contains("d: download file"));
+        assert!(text.contains("a: download all"));
+        assert!(!text.contains("Tab: select file"));
 
         app.preview = None;
         app.help_open = true;
-        let text = render_to_string(&app, 120, 34);
+        let text = render_to_string(&app, 120, 40);
         assert!(text.contains("Help · Keybindings"));
         assert!(text.contains("Download selected resource/attachment"));
+        assert!(text.contains("Preview: d / Enter"));
+        assert!(text.contains("Preview: a / D"));
+        assert!(text.contains("Preview: Tab / BackTab"));
         assert!(text.contains("Toggle help / quit"));
+    }
+
+    #[test]
+    fn renders_assignment_preview_attachments_box_and_cycles_selection() {
+        use crate::models::AssignmentDetail;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = sample_app();
+        app.preview = Some(Preview {
+            title: "Homework 1".to_string(),
+            lines: vec!["Loading...".to_string()],
+            attachments: Vec::new(),
+            selected_attachment: 0,
+            scroll: 0,
+            loading: true,
+            source: PreviewSource::Module { cmid: 102 },
+        });
+        app.handle_msg(crate::tui::app::AppMsg::ModuleDetailLoaded {
+            cmid: 102,
+            result: Ok(ModulePreview::Assignment(AssignmentDetail {
+                cmid: 102,
+                course_id: Some(1),
+                title: "Homework 1".to_string(),
+                url: "https://moodle.example.edu/mod/assign/view.php?id=102".to_string(),
+                description: "Read the attached sheet.".to_string(),
+                submission_status: Some("Not submitted".to_string()),
+                grading_status: None,
+                due_date: None,
+                time_remaining: None,
+                last_modified: None,
+                status_rows: Default::default(),
+                attachments: vec![
+                    FileAttachment {
+                        name: "Aufgabenblatt.pdf".to_string(),
+                        url: "https://moodle.example.edu/pluginfile.php/1/Aufgabenblatt.pdf?forcedownload=1"
+                            .to_string(),
+                        mime_type: Some("application/pdf".to_string()),
+                        size: Some(2048),
+                        subfolder: None,
+                    },
+                    FileAttachment {
+                        name: "hinweise.txt".to_string(),
+                        url: "https://moodle.example.edu/pluginfile.php/1/hinweise.txt".to_string(),
+                        mime_type: None,
+                        size: Some(64),
+                        subfolder: None,
+                    },
+                ],
+            })),
+        });
+
+        let text = render_to_string(&app, 120, 34);
+        assert!(text.contains("Attachments (2)"));
+        assert!(text.contains("Read the attached sheet."));
+        assert!(text.contains("▶ [1] Aufgabenblatt.pdf"));
+        assert!(text.contains("[2] hinweise.txt"));
+        assert!(text.contains("Tab: select file"));
+        assert!(text.contains("a: download all"));
+        assert!(text
+            .lines()
+            .any(|line| line.contains("▶") && line.contains("[1]") && line.contains("Aufgabenblatt.pdf")));
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let text = render_to_string(&app, 120, 34);
+        assert!(text
+            .lines()
+            .any(|line| line.contains("▶") && line.contains("[2]") && line.contains("hinweise.txt")));
+
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::tui::app::Action::DownloadUrl { label, url }]
+                if label == "hinweise.txt"
+                    && url == "https://moodle.example.edu/pluginfile.php/1/hinweise.txt"
+        ));
+
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::tui::app::Action::DownloadPreviewAll { files, .. }] if files.len() == 2
+        ));
+
+        app.preview.as_mut().unwrap().scroll = 10;
+        let text = render_to_string(&app, 120, 34);
+        assert!(text.contains("Attachments (2)"));
+        assert!(text.contains("hinweise.txt"));
+
+        for (width, height) in [(40, 12), (24, 8)] {
+            let _ = render_to_string(&app, width, height);
+        }
     }
 
     #[test]
@@ -1310,6 +1498,7 @@ mod tests {
                     title: "Small".to_string(),
                     lines: vec!["line".to_string()],
                     attachments: Vec::new(),
+                    selected_attachment: 0,
                     scroll: 0,
                     loading: false,
                     source: PreviewSource::Static,

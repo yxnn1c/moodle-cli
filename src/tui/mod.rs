@@ -194,6 +194,19 @@ async fn run_action(action: Action, client: Arc<Mutex<MoodleClient>>) -> AppMsg 
             };
             AppMsg::DownloadFinished { label, result }
         }
+        Action::DownloadPreviewAll { label, files } => {
+            let destination = crate::config::default_download_dir();
+            let destination_text = destination.to_string_lossy().to_string();
+            let result = {
+                let mut c = client.lock().await;
+                download_all_to_downloads(&mut c, &files).await
+            };
+            AppMsg::FolderDownloadFinished {
+                label,
+                destination: destination_text,
+                result,
+            }
+        }
         Action::DownloadFolderAll {
             label,
             files,
@@ -258,6 +271,25 @@ async fn download_to_downloads(client: &mut MoodleClient, url: &str) -> Result<(
     std::fs::create_dir_all(&dir)?;
     let (path, bytes, _meta) = client.download_file(url, &dir).await?;
     Ok((path.to_string_lossy().to_string(), bytes))
+}
+
+async fn download_all_to_downloads(
+    client: &mut MoodleClient,
+    files: &[FileAttachment],
+) -> Result<(usize, u64)> {
+    let mut downloaded = 0usize;
+    let mut total_bytes = 0u64;
+    for file in files {
+        if file.url.trim().is_empty() {
+            continue;
+        }
+        let (_path, bytes) = download_to_downloads(client, &file.url).await.map_err(|err| {
+            MoodleError::Other(format!("Failed to download {}: {err}", file.name))
+        })?;
+        downloaded += 1;
+        total_bytes += bytes;
+    }
+    Ok((downloaded, total_bytes))
 }
 
 async fn download_folder_files(

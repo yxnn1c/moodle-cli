@@ -135,6 +135,48 @@ fn clean_text(el: ElementRef<'_>) -> String {
     collapse_ws(&element_text(el))
 }
 
+fn is_comment_area_element(el: ElementRef<'_>) -> bool {
+    let classes = el.attr("class").unwrap_or("");
+    classes.split_whitespace().any(|c| {
+        matches!(c, "comment-area" | "comment-ctrl" | "comment-list")
+    })
+}
+
+fn collect_text_without_comment_areas(el: ElementRef<'_>, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(t) => out.push_str(&t.text),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    if !is_skip_element(child_el) && !is_comment_area_element(child_el) {
+                        collect_text_without_comment_areas(child_el, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clean_text_without_comment_areas(el: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    if !is_skip_element(el) && !is_comment_area_element(el) {
+        collect_text_without_comment_areas(el, &mut out);
+    }
+    collapse_ws(&out)
+}
+
+fn is_comment_template_noise(text: &str) -> bool {
+    text.contains("___picture___")
+        || text.contains("___name___")
+        || text.contains("___time___")
+        || text.contains("___content___")
+        || text.contains("Kommentare anzeigen")
+        || text.contains("Kommentar speichern")
+        || text.contains("Show comments")
+        || text.contains("Save comment")
+}
+
 fn text_node_lines(el: ElementRef<'_>, lines: &mut Vec<String>) {
     for child in el.children() {
         match child.value() {
@@ -577,6 +619,31 @@ pub fn html_to_markdown(html: &str, base_url: &str) -> String {
     collapse_excess_newlines(&normalized).trim().to_string()
 }
 
+fn attachment_from_anchor(
+    anchor: ElementRef<'_>,
+    base_url: &str,
+    seen: &mut HashSet<String>,
+) -> Option<FileAttachment> {
+    let href = anchor.attr("href")?;
+    if !href.contains("pluginfile.php") {
+        return None;
+    }
+    let full = join_url(base_url, href);
+    let canon = full.split('#').next().unwrap_or(&full).to_string();
+    if !seen.insert(canon.clone()) {
+        return None;
+    }
+    let label = collapse_ws(&element_text(anchor));
+    let fname = filename_from_url(&canon, if label.is_empty() { "file" } else { &label });
+    Some(FileAttachment {
+        name: fname,
+        url: canon,
+        mime_type: None,
+        size: None,
+        subfolder: None,
+    })
+}
+
 fn pluginfile_links_from<'a>(
     anchors: impl Iterator<Item = ElementRef<'a>>,
     base_url: &str,
@@ -584,26 +651,9 @@ fn pluginfile_links_from<'a>(
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for a in anchors {
-        let Some(href) = a.attr("href") else {
-            continue;
-        };
-        if !href.contains("pluginfile.php") {
-            continue;
+        if let Some(attachment) = attachment_from_anchor(a, base_url, &mut seen) {
+            found.push(attachment);
         }
-        let full = join_url(base_url, href);
-        let canon = full.split('#').next().unwrap_or(&full).to_string();
-        if !seen.insert(canon.clone()) {
-            continue;
-        }
-        let label = collapse_ws(&element_text(a));
-        let fname = filename_from_url(&canon, if label.is_empty() { "file" } else { &label });
-        found.push(FileAttachment {
-            name: fname,
-            url: canon,
-            mime_type: None,
-            size: None,
-            subfolder: None,
-        });
     }
     found
 }
@@ -1320,14 +1370,26 @@ pub fn parse_assignment_page(html: &str, cmid: u64, base_url: &str) -> Assignmen
             let th = tr.select(&sel("th")).next();
             let td = tr.select(&sel("td")).next();
             if let (Some(th), Some(td)) = (th, td) {
-                let key = clean_text(th);
-                let value = clean_text(td);
-                if !key.is_empty() {
-                    status_rows.insert(key, value);
+                let key = clean_text_without_comment_areas(th);
+                let value = clean_text_without_comment_areas(td);
+                if key.is_empty() {
+                    continue;
                 }
+                if is_comment_template_noise(&key) || is_comment_template_noise(&value) {
+                    continue;
+                }
+                let lower_key = key.to_lowercase();
+                if value.is_empty()
+                    && (lower_key.contains("comment") || lower_key.contains("kommentar"))
+                {
+                    continue;
+                }
+                status_rows.insert(key, value);
             }
         }
     }
+    status_rows
+        .retain(|key, value| !is_comment_template_noise(key) && !is_comment_template_noise(value));
 
     let pick = |keywords: &[&str]| -> Option<String> {
         for (key, value) in &status_rows {
@@ -1339,12 +1401,35 @@ pub fn parse_assignment_page(html: &str, cmid: u64, base_url: &str) -> Assignmen
         None
     };
 
-    let main_region = doc.select(&sel("[role='main']")).next();
-    let attachments = if let Some(main) = main_region {
-        pluginfile_links_in(main, base_url)
-    } else {
-        pluginfile_links_from(doc.select(&sel("a[href]")), base_url)
-    };
+    let mut attachments = Vec::new();
+    let mut seen_attachment_urls = HashSet::new();
+    let containers = [
+        ".activity-description",
+        "#intro",
+        ".assignintro",
+        ".fileuploadsubmission",
+        "[role='main']",
+    ];
+    for container_selector in containers {
+        for container in doc.select(&sel(container_selector)) {
+            for anchor in container.select(&sel("a[href]")) {
+                if let Some(attachment) =
+                    attachment_from_anchor(anchor, base_url, &mut seen_attachment_urls)
+                {
+                    attachments.push(attachment);
+                }
+            }
+        }
+    }
+    if attachments.is_empty() {
+        for anchor in doc.select(&sel("a[href]")) {
+            if let Some(attachment) =
+                attachment_from_anchor(anchor, base_url, &mut seen_attachment_urls)
+            {
+                attachments.push(attachment);
+            }
+        }
+    }
 
     AssignmentDetail {
         cmid,
@@ -2119,6 +2204,61 @@ mod tests {
         assert!(assign.description.contains("**ER-Diagramm**"));
         assert_eq!(assign.attachments.len(), 1);
         assert_eq!(assign.attachments[0].name, "blatt1.pdf");
+    }
+
+    #[test]
+    fn test_parse_assignment_strips_comment_templates_and_keeps_forcedownload_attachments() {
+        let html = r##"
+        <div class="page-header-headings"><h1>Übungsblatt 2</h1></div>
+        <div role="main">
+          <div class="activity-description">
+            <p>Bearbeiten Sie die Aufgaben.</p>
+            <a href="/pluginfile.php/99/mod_assign/introattachment/0/Aufgabenblatt.pdf?forcedownload=1">Aufgabenblatt.pdf</a>
+          </div>
+          <div id="intro">
+            <a href="https://moodle.example.edu/pluginfile.php/99/mod_assign/introattachment/0/Aufgabenblatt.pdf?forcedownload=1">Aufgabenblatt.pdf</a>
+          </div>
+          <div class="fileuploadsubmission">
+            <a href="https://moodle.example.edu/pluginfile.php/99/mod_assign/submission_files/1/hinweise.txt?forcedownload=1">hinweise.txt</a>
+          </div>
+          <div class="submissionstatustable">
+            <table class="generaltable">
+              <tr><th>Submission status</th><td>Not submitted</td></tr>
+              <tr><th>Submission comments</th><td>
+                <div class="comment-area">
+                  <div class="comment-list"><div class="comment">___picture___ ___name___ ___time___ ___content___</div></div>
+                </div>
+                <div class="comment-ctrl">
+                  ___picture___ ___name___ ___time___ ___content___
+                  <a href="#">Kommentare anzeigen</a>
+                  <button>Kommentar speichern</button>
+                  <a href="#">Abbrechen</a>
+                </div>
+              </td></tr>
+              <tr><th>Noise row</th><td>___picture___ ___content___</td></tr>
+            </table>
+          </div>
+        </div>
+        "##;
+        let assign = parse_assignment_page(html, 505, BASE);
+        assert_eq!(assign.submission_status.as_deref(), Some("Not submitted"));
+        let status_debug = format!("{:?}", assign.status_rows);
+        assert!(!status_debug.contains("___picture___"));
+        assert!(!status_debug.contains("___content___"));
+        assert!(!status_debug.contains("Kommentare anzeigen"));
+        assert!(!status_debug.contains("Kommentar speichern"));
+        assert!(!assign.status_rows.contains_key("Submission comments"));
+        assert!(!assign.status_rows.contains_key("Noise row"));
+        let urls: Vec<&str> = assign.attachments.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.contains(
+            &"https://moodle.example.edu/pluginfile.php/99/mod_assign/introattachment/0/Aufgabenblatt.pdf?forcedownload=1"
+        ));
+        assert!(urls.contains(
+            &"https://moodle.example.edu/pluginfile.php/99/mod_assign/submission_files/1/hinweise.txt?forcedownload=1"
+        ));
+        assert!(assign.attachments.iter().any(|a| a.name == "Aufgabenblatt.pdf"));
+        assert!(assign.attachments.iter().any(|a| a.name == "hinweise.txt"));
     }
 
     #[test]

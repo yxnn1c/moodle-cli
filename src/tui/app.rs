@@ -78,6 +78,7 @@ pub struct Preview {
     pub title: String,
     pub lines: Vec<String>,
     pub attachments: Vec<FileAttachment>,
+    pub selected_attachment: usize,
     pub scroll: u16,
     pub loading: bool,
     pub source: PreviewSource,
@@ -89,10 +90,21 @@ impl Preview {
             title,
             lines: vec!["Loading...".to_string()],
             attachments: Vec::new(),
+            selected_attachment: 0,
             scroll: 0,
             loading: true,
             source,
         }
+    }
+
+    pub fn current_attachment(&self) -> Option<&FileAttachment> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        let idx = self
+            .selected_attachment
+            .min(self.attachments.len().saturating_sub(1));
+        self.attachments.get(idx)
     }
 }
 
@@ -150,6 +162,10 @@ pub enum Action {
     },
     LoadAnnouncementThread { discussion_id: u64 },
     DownloadUrl { label: String, url: String },
+    DownloadPreviewAll {
+        label: String,
+        files: Vec<FileAttachment>,
+    },
     DownloadFolderAll {
         label: String,
         files: Vec<FileAttachment>,
@@ -504,6 +520,7 @@ impl App {
                                     title,
                                     lines,
                                     attachments,
+                                    selected_attachment: 0,
                                     scroll: 0,
                                     loading: false,
                                     source: PreviewSource::Module { cmid },
@@ -521,6 +538,7 @@ impl App {
                                     err.to_string(),
                                 ];
                                 preview.attachments.clear();
+                                preview.selected_attachment = 0;
                             }
                         }
                         self.set_status(format!("Detail error: {err}"));
@@ -549,6 +567,7 @@ impl App {
                                     title,
                                     lines,
                                     attachments,
+                                    selected_attachment: 0,
                                     scroll: 0,
                                     loading: false,
                                     source: PreviewSource::Announcement { discussion_id },
@@ -566,6 +585,7 @@ impl App {
                                     err.to_string(),
                                 ];
                                 preview.attachments.clear();
+                                preview.selected_attachment = 0;
                             }
                         }
                         self.set_status(format!("Discussion error: {err}"));
@@ -842,8 +862,12 @@ impl App {
     }
 
     fn handle_preview_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let has_attachments = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.attachments.is_empty());
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Backspace => {
                 self.preview = None;
                 Vec::new()
             }
@@ -883,10 +907,81 @@ impl App {
                 }
                 Vec::new()
             }
+            KeyCode::Char('d') if has_attachments => self.download_selected_preview_attachment(),
+            KeyCode::Enter if has_attachments => self.download_selected_preview_attachment(),
+            KeyCode::Char('a') | KeyCode::Char('D') if has_attachments => {
+                self.download_all_preview_attachments()
+            }
+            KeyCode::Tab | KeyCode::Char(']') | KeyCode::Char('n') if has_attachments => {
+                self.cycle_preview_attachment(1);
+                Vec::new()
+            }
+            KeyCode::BackTab | KeyCode::Char('[') | KeyCode::Char('p') if has_attachments => {
+                self.cycle_preview_attachment(-1);
+                Vec::new()
+            }
             KeyCode::Char('d') => self.start_download(),
             KeyCode::Char('s') => self.sync_selected_course(),
             _ => Vec::new(),
         }
+    }
+
+    fn cycle_preview_attachment(&mut self, delta: isize) {
+        if let Some(preview) = self.preview.as_mut() {
+            let len = preview.attachments.len();
+            if len == 0 {
+                preview.selected_attachment = 0;
+                return;
+            }
+            let current = preview.selected_attachment.min(len - 1) as isize;
+            preview.selected_attachment = (current + delta).rem_euclid(len as isize) as usize;
+        }
+    }
+
+    fn download_selected_preview_attachment(&mut self) -> Vec<Action> {
+        let Some(preview) = self.preview.as_ref() else {
+            return Vec::new();
+        };
+        let Some(attachment) = preview.current_attachment().cloned() else {
+            self.set_status("No attachment selected in preview.");
+            return Vec::new();
+        };
+        if attachment.url.trim().is_empty() {
+            self.set_status(format!("File '{}' has no download URL.", attachment.name));
+            return Vec::new();
+        }
+        self.set_status(format!("Downloading {} ...", attachment.name));
+        vec![Action::DownloadUrl {
+            label: attachment.name,
+            url: attachment.url,
+        }]
+    }
+
+    fn download_all_preview_attachments(&mut self) -> Vec<Action> {
+        let Some(preview) = self.preview.as_ref() else {
+            return Vec::new();
+        };
+        if preview.attachments.is_empty() {
+            self.set_status("Preview has no attachments to download.");
+            return Vec::new();
+        }
+        let label = preview.title.clone();
+        let files: Vec<FileAttachment> = preview
+            .attachments
+            .iter()
+            .filter(|file| !file.url.trim().is_empty())
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            self.set_status("Preview attachments have no download URLs.");
+            return Vec::new();
+        }
+        self.set_status(format!(
+            "Downloading {} attachment(s) from '{}' ...",
+            files.len(),
+            label
+        ));
+        vec![Action::DownloadPreviewAll { label, files }]
     }
 
     fn scroll_preview(&mut self, delta: isize) {
@@ -1142,7 +1237,7 @@ impl App {
         let preview_attachment = self
             .preview
             .as_ref()
-            .and_then(|preview| preview.attachments.first().cloned());
+            .and_then(|preview| preview.current_attachment().cloned());
         if let Some(att) = preview_attachment {
             self.set_status(format!("Downloading {} ...", att.name));
             return vec![Action::DownloadUrl {
@@ -1373,6 +1468,7 @@ fn preview_from_module_detail(fallback_title: &str, detail: &ModulePreview) -> P
         title: preview_title(fallback_title, detail),
         lines,
         attachments,
+        selected_attachment: 0,
         scroll: 0,
         loading: false,
         source: PreviewSource::Static,
@@ -1558,6 +1654,7 @@ fn preview_from_thread(fallback_title: &str, detail: &ForumDiscussionDetail) -> 
         },
         lines,
         attachments,
+        selected_attachment: 0,
         scroll: 0,
         loading: false,
         source: PreviewSource::Static,
@@ -1570,6 +1667,7 @@ pub fn thread_preview_content(detail: &ForumDiscussionDetail) -> (Vec<String>, V
         lines.push(format!("URL: {}", detail.url));
     }
     let mut all_attachments = Vec::new();
+    let mut seen_attachment_urls = HashSet::new();
     if detail.posts.is_empty() {
         lines.push(String::new());
         lines.push("(No posts in this discussion.)".to_string());
@@ -1598,7 +1696,16 @@ pub fn thread_preview_content(detail: &ForumDiscussionDetail) -> (Vec<String>, V
         }
         if !post.attachments.is_empty() {
             push_attachments(&mut lines, &post.attachments);
-            all_attachments.extend(post.attachments.clone());
+            for attachment in &post.attachments {
+                let key = if attachment.url.trim().is_empty() {
+                    format!("name:{}", attachment.name)
+                } else {
+                    attachment.url.clone()
+                };
+                if seen_attachment_urls.insert(key) {
+                    all_attachments.push(attachment.clone());
+                }
+            }
         }
     }
     (lines, all_attachments)
@@ -1638,6 +1745,7 @@ fn preview_from_deadline(event: &DeadlineEvent) -> Preview {
         title: event.name.clone(),
         lines,
         attachments: Vec::new(),
+        selected_attachment: 0,
         scroll: 0,
         loading: false,
         source: PreviewSource::Static,
@@ -2065,6 +2173,185 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("Hello thread body")));
+    }
+
+    #[test]
+    fn assignment_preview_attachments_cycle_and_download_actions() {
+        let mut app = seeded_app();
+        app.course_details
+            .get_mut(&1)
+            .unwrap()
+            .sections[0]
+            .modules
+            .push(sample_module(1002, "Homework 1", "assign"));
+        app.focus = FocusPane::Modules;
+        app.module_sel = 2;
+
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::LoadModuleDetail { module, .. }] if module.cmid == 1002
+        ));
+        assert!(app.preview.as_ref().is_some_and(|p| p.loading));
+
+        let first = FileAttachment {
+            name: "Aufgabenblatt.pdf".to_string(),
+            url: "https://moodle.example.edu/pluginfile.php/1/Aufgabenblatt.pdf?forcedownload=1"
+                .to_string(),
+            mime_type: Some("application/pdf".to_string()),
+            size: Some(2048),
+            subfolder: None,
+        };
+        let second = FileAttachment {
+            name: "hinweise.txt".to_string(),
+            url: "https://moodle.example.edu/pluginfile.php/1/hinweise.txt".to_string(),
+            mime_type: None,
+            size: Some(64),
+            subfolder: None,
+        };
+        let actions = app.handle_msg(AppMsg::ModuleDetailLoaded {
+            cmid: 1002,
+            result: Ok(ModulePreview::Assignment(AssignmentDetail {
+                cmid: 1002,
+                course_id: Some(1),
+                title: "Homework 1".to_string(),
+                url: "https://moodle.example.edu/mod/assign/view.php?id=1002".to_string(),
+                description: "Read the attached sheet.".to_string(),
+                submission_status: Some("Not submitted".to_string()),
+                grading_status: None,
+                due_date: None,
+                time_remaining: None,
+                last_modified: None,
+                status_rows: Default::default(),
+                attachments: vec![first.clone(), second.clone()],
+            })),
+        });
+        assert!(actions.is_empty());
+        {
+            let preview = app.preview.as_ref().expect("loaded assignment preview");
+            assert!(!preview.loading);
+            assert_eq!(preview.attachments, vec![first.clone(), second.clone()]);
+            assert_eq!(preview.selected_attachment, 0);
+            assert_eq!(preview.current_attachment(), Some(&first));
+        }
+
+        let actions = app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadUrl { label, url }]
+                if label == &first.name && url == &first.url
+        ));
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 1);
+        let actions = app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadUrl { label, url }]
+                if label == &second.name && url == &second.url
+        ));
+        let actions = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadUrl { label, url }]
+                if label == &second.name && url == &second.url
+        ));
+
+        let actions = app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadPreviewAll { label, files }]
+                if label == "Homework 1" && files == &vec![first.clone(), second.clone()]
+        ));
+        let actions = app.handle_key(key(KeyCode::Char('D')));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::DownloadPreviewAll { files, .. }]
+                if files == &vec![first.clone(), second.clone()]
+        ));
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            app.preview.as_ref().unwrap().selected_attachment,
+            0,
+            "Tab wraps around to the first attachment"
+        );
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 1);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 0);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 1);
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 0);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.preview.as_ref().unwrap().selected_attachment, 1);
+
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.preview.as_ref().unwrap().scroll, 1);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.preview.as_ref().unwrap().scroll, 0);
+
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn preview_attachments_deduplicate_forum_posts_and_cover_page_and_resource() {
+        let attachment = FileAttachment {
+            name: "sheet.pdf".to_string(),
+            url: "https://moodle.example.edu/pluginfile.php/1/sheet.pdf".to_string(),
+            mime_type: Some("application/pdf".to_string()),
+            size: Some(256),
+            subfolder: None,
+        };
+        let detail = ForumDiscussionDetail {
+            id: 55,
+            subject: "Welcome".to_string(),
+            url: "https://moodle.example.edu/mod/forum/discuss.php?d=55".to_string(),
+            posts: vec![
+                ForumPost {
+                    id: Some(1),
+                    subject: "Welcome".to_string(),
+                    author: Some("Staff".to_string()),
+                    created: Some("Today".to_string()),
+                    body_markdown: "First post".to_string(),
+                    attachments: vec![attachment.clone()],
+                },
+                ForumPost {
+                    id: Some(2),
+                    subject: "Reply".to_string(),
+                    author: Some("Staff".to_string()),
+                    created: Some("Today".to_string()),
+                    body_markdown: "Second post".to_string(),
+                    attachments: vec![attachment.clone()],
+                },
+            ],
+        };
+        let (_, thread_attachments) = thread_preview_content(&detail);
+        assert_eq!(thread_attachments, vec![attachment.clone()]);
+
+        let page_preview = preview_from_module_detail(
+            "Page",
+            &ModulePreview::Page(PageDetail {
+                cmid: 1,
+                title: "Page".to_string(),
+                url: "https://moodle.example.edu/mod/page/view.php?id=1".to_string(),
+                content_markdown: "Body".to_string(),
+                attachments: vec![attachment.clone()],
+            }),
+        );
+        assert_eq!(page_preview.attachments, vec![attachment.clone()]);
+
+        let module = sample_module(2, "Sheet", "resource");
+        let resource_preview = preview_from_module_detail(
+            "Sheet",
+            &ModulePreview::Resource {
+                module,
+                attachment: Some(attachment.clone()),
+            },
+        );
+        assert_eq!(resource_preview.attachments, vec![attachment]);
     }
 
     #[test]
