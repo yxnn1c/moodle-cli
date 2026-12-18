@@ -1,11 +1,6 @@
-# Python / uv
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-*.egg-info/
-dist/
-build/
+# Rust / Cargo
+/target/
+**/*.rs.bk
 
 # Local secrets & synced course material
 .env
